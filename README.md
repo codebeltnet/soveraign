@@ -12,6 +12,7 @@ Soveraign is a sovereign, self-hosted, identity-first foundation for persistent 
 2. **Persistent identity. Ephemeral execution.** An agent is a persistent identity, not a continuously running AI process. Its identity, configuration, memory, credentials, workspaces, and task history survive container replacement while individual AI processes are invoked on demand with zero idle token consumption. *An agent is never done. A task is done.*
 3. **File first. Infrastructure on merit.** Default to ordinary files, directories, and persistent volumes. Introduce databases, message brokers, distributed caches, or object storage only when demonstrated requirements justify them. Optional remote backups never become operational dependencies.
 4. **Deterministic where possible. Agentic where necessary.** Prefer deterministic engineering — primarily PowerShell 7 and modern .NET/C# — for automation, provisioning, validation, and future orchestration. Invoke AI agents only when reasoning is genuinely required.
+5. **Attribute the identity, not the intelligence.** Distinguish independently identifiable contributors — humans and persistent digital colleagues (synths) — from the AI models, providers, tools, and execution harnesses they use. A synth retains its configured identity regardless of whether it works through Claude Code, Codex, Antigravity, OpenCode, Copilot CLI, Freebuff, or another runtime, suppressing automatic vendor trailers, promotional footers, and AI session URLs while preserving legitimate human/synth attribution and mandatory repository requirements.
 
 ## What Soveraign Is — and Is Not
 
@@ -30,7 +31,7 @@ Soveraign is **not** another AI coding agent, custom harness, inference gateway,
 - **Primary development stack:** .NET 10 LTS SDK, .NET 11 STS SDK, and PowerShell 7.
 - **Complementary stacks:** Node.js LTS & npm, Python 3, `uv`, Go, and C/C++ build tooling (`build-essential`, `cmake`, `ninja`).
 - **Developer & infrastructure CLI tooling:** `git`, `gh`, `ssh`, `tmux`, `curl`, `wget`, `jq`, `yq`, `rg`, `fd`, `fzf`, `bat`, `eza`, `nvim`, `lazygit`, `btop`, `starship`, `docker` CLI + `buildx` + `compose`, `kubectl`, and `helm`.
-- **Official agent runtime provisioning (`soveraign-install-runtime`):** Explicit post-deployment installation and updates from official upstream channels into persistent `~/.local` for:
+- **Official agent runtime provisioning (`soveraign-install-runtime`):** Explicit post-deployment installation, updates, and safe idempotent identity-first attribution configuration from official upstream channels into persistent `/home/agent` for:
   - `codex` (OpenAI Codex CLI)
   - `claude` (Anthropic Claude Code)
   - `antigravity` (Google Antigravity CLI, `agy`)

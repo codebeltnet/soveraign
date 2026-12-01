@@ -2,7 +2,7 @@
 
 ## 1. Governing Foundational Principles
 
-Four foundational principles govern every architectural, operational, and implementation decision in Soveraign. These are binding design decisions, not merely aspirational statements:
+Five foundational principles govern every architectural, operational, and implementation decision in Soveraign. These are binding design decisions, not merely aspirational statements:
 
 ### 1.1 Maximum autonomy. Absolute sovereignty.
 
@@ -34,9 +34,22 @@ Prefer PowerShell 7 and modern .NET/C# — including file-based C# applications 
 
 Invoke AI agents only when reasoning is genuinely necessary. Avoid unnecessary token consumption, recursive delegation, unbounded retries, and AI-driven coordination that could be implemented deterministically.
 
+### 1.5 Attribute the identity, not the intelligence.
+
+Soveraign distinguishes independently identifiable contributors — humans and persistent digital colleagues (**synths**) — from the AI models, providers, tools, and execution harnesses they use.
+
+A synth retains its configured identity regardless of whether its work is performed using Claude Code, Codex, Antigravity, OpenCode, GitHub Copilot CLI, Freebuff, or another runtime. Models and harnesses are instruments; the contributor is the accountable human or synth identity.
+
+Identity-first attribution requires that Soveraign:
+
+- Preserve each synth's configured Git author and committer identities without ever hard-coding specific synth identities into Soveraign.
+- Preserve legitimate human and independently identifiable synth co-authorship.
+- Suppress automatically generated vendor-specific `Co-Authored-By` trailers, promotional attribution footers, and AI session URLs in commits and pull requests.
+- Preserve mandatory disclosures, licensing notices, Developer Certificate of Origin (`Signed-off-by`) sign-offs, and repository-specific contribution requirements.
+
 ### Supporting Architectural Invariants
 
-These operational invariants reinforce the four governing principles:
+These operational invariants reinforce the five governing principles:
 
 - **Independent operational identity:** Agents are independently identifiable with their own workspaces, Git identities, mailboxes, and scoped resource grants, separate from AI subscription ownership.
 - **Identity continuity:** An agent's identity survives changes in models, runtimes, container images, and underlying hosts.
@@ -52,7 +65,7 @@ Soveraign establishes the following conceptual vocabulary for documentation, con
 | Concept | Definition |
 |---|---|
 | **Operator / Supervisor** | Human accountable for infrastructure, lifecycle control, external grants, and agent supervision. |
-| **Agent** | Independently identifiable, persistent digital colleague. |
+| **Agent / Synth** | Independently identifiable, persistent digital colleague, distinct from the AI models, providers, tools, and execution harnesses it uses. |
 | **Personality** | An agent's behavioral instructions, values, communication style, and preferences. |
 | **Instance** | An isolated execution environment (container + instance-scoped persistent volumes) associated with an agent. |
 | **Runtime** | Official, unmodified AI CLI software through which an agent reasons and performs work (e.g., Codex, Claude Code, Antigravity CLI, OpenCode, Copilot CLI, Freebuff). |
@@ -77,7 +90,8 @@ An agent's **operational identity** and its **AI subscription owner** are distin
 
 Identity governance rules:
 
-- **Transparent identification:** Agent operational identities should be clearly identifiable as agents where appropriate and must never falsely impersonate human beings.
+- **Transparent identification:** Agent operational identities should be clearly identifiable as synths/agents where appropriate and must never falsely impersonate human beings.
+- **Identity-first attribution:** Commits and pull requests attribute the accountable human or synth identity rather than the underlying AI model, provider, or execution harness. Configured Git author/committer identities, legitimate human and synth co-authorship, mandatory disclosures, licensing notices, DCO sign-offs, and repository-specific contribution rules remain intact, while automatic vendor `Co-Authored-By` trailers, promotional footers, and AI session URLs are suppressed through official runtime settings and global instructions.
 - **Real security boundaries:** Prompt-based restrictions are not security boundaries. Boundaries are enforced via container isolation, host resource denial, instance-scoped volumes, network controls, and service-level grants.
 - **Revocation vs. deletion:** Revoking an external resource grant stops future access, but does not erase data already written to persistent volumes. Operators must audit and purge retained files explicitly when offboarding or revoking sensitive access.
 - **Repository independence:** Specific agent deployments keep their personal identity files, accounts, host addresses, topology, and resource grants completely outside this reusable repository.
@@ -127,3 +141,9 @@ Soveraign explicitly separates four lifecycles (detailed further in [docs/operat
 
 - **Decision:** Version the repository with standalone `minver-cli` in `.config/dotnet-tools.json` (`--tag-prefix v`) without placeholder `.csproj` files. Build and smoke-test `linux/amd64` (`ubuntu-26.04`) and `linux/arm64` (`ubuntu-26.04-arm`) on native GitHub runners, assemble the multi-arch OCI index strictly from verified immutable digests, publish privately to GHCR, attest provenance and SBOMs, pin third-party Actions by full commit SHA while referencing Codebelt-owned Actions by release tag, and require human approval for promotion.
 - **Rationale:** Eliminates QEMU verification blind spots, prevents drift between tested and published artifacts, preserves Codebelt CI/CD standards, and enforces human-gated releases.
+
+### ADR-007: Identity-First Attribution Provisioning and Separation from Workflow Tooling
+
+- **Decision:** Integrate identity-first attribution into `soveraign-install-runtime` for every supported runtime (on initial installation and explicit updates), preferring officially supported native runtime settings and adding concise global attribution instructions where native configuration is unavailable or insufficient. Merge configuration files safely and idempotently inside the persistent `/home/agent` volume without overwriting existing user settings. Deliberately omit a mandatory global Git `core.hooksPath` override, custom Git hook framework, or duplicated commit-validation scripts.
+- **Rationale:** Enforces *Attribute the identity, not the intelligence* while respecting *File first. Infrastructure on merit.* and preserving existing repository-local Git hooks (such as Husky, pre-commit, or repository DCO/commit-msg checks). Maintains a clean separation of responsibilities between Soveraign (persistent synth identity, native runtime settings, global attribution instructions, and provisioning) and optional engineering workflow suites such as Codebelt Agentic (`git-visual-commits` deterministic commit identity and trailer validation via `validate-commit-trailers.ps1`, and `git-remote-release` contributor attribution).
+- **Consequences:** Soveraign operates independently without Codebelt Agentic and complements Codebelt Agentic skills seamlessly when installed. Runtimes that enforce vendor attribution server-side (such as Codex ChatGPT account settings) or via hardcoded tool prompts without a user setting (such as Freebuff) are documented transparently alongside their operational mitigations in [docs/runtimes.md](runtimes.md).
