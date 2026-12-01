@@ -1,0 +1,34 @@
+name: soveraign
+
+services:
+  agent:
+    image: ${SOVERAIGN_IMAGE:-ghcr.io/codebeltnet/soveraign:0.1.0}
+    container_name: ${SOVERAIGN_CONTAINER_NAME:-soveraign-agent}
+    hostname: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
+    restart: unless-stopped
+    init: true
+    stdin_open: true
+    tty: true
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      SOVERAIGN_AGENT_NAME: ${SOVERAIGN_AGENT_NAME:-agent}
+      SOVERAIGN_AGENT_DISPLAY_NAME: ${SOVERAIGN_AGENT_DISPLAY_NAME:-Soveraign Agent}
+      SOVERAIGN_INSTANCE_NAME: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
+      SOVERAIGN_GIT_USER_NAME: ${SOVERAIGN_GIT_USER_NAME:-}
+      SOVERAIGN_GIT_USER_EMAIL: ${SOVERAIGN_GIT_USER_EMAIL:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - soveraign_home:/home/agent
+      - soveraign_workspace:/workspace
+      - soveraign_cache:/home/agent/.cache
+      # Optional read-only mount for shared declarative agent identity/personality files:
+      # - ./identity:/etc/soveraign/identity:ro
+
+volumes:
+  soveraign_home:
+  soveraign_workspace:
+  soveraign_cache:

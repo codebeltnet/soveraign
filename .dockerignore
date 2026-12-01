@@ -1,0 +1,7 @@
+# Exclude everything by default; allow only files needed for the image build
+*
+!docker/entrypoint.sh
+!docker/scripts/
+!docker/scripts/**
+!docker/skel/
+!docker/skel/**

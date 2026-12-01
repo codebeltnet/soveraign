@@ -1,0 +1,34 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+format = """
+${env_var.SOVERAIGN_AGENT_NAME}\
+$directory\
+$git_branch\
+$git_status\
+$dotnet\
+$nodejs\
+$python\
+$golang\
+$cmd_duration\
+$line_break\
+$character"""
+
+[env_var.SOVERAIGN_AGENT_NAME]
+format = '[\[$env_value\]](bold cyan) '
+disabled = false
+
+[directory]
+truncation_length = 4
+truncate_to_repo = true
+
+[dotnet]
+symbol = ".NET "
+
+[nodejs]
+symbol = "node "
+
+[python]
+symbol = "py "
+
+[golang]
+symbol = "go "

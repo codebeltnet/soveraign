@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Official post-deployment installer for third-party agent runtimes whose
+# license or redistribution terms prohibit bundling in the distributable image.
+# Installs strictly into the agent's persistent home directory (~/.local) so
+# installed runtimes survive container replacement.
+
+usage() {
+    cat <<'EOF'
+Usage: soveraign-install-runtime <command>
+
+Commands:
+  list          List supported post-deployment runtimes and installation status
+  claude        Install Anthropic Claude Code via official npm package into ~/.local/npm-global
+  antigravity   Install Google Antigravity CLI (agy) via official installer into ~/.local/bin
+  all           Install all post-deployment runtimes
+
+Notes:
+  - These runtimes are proprietary software governed by their respective vendor terms.
+  - Soveraign does not bundle, modify, or redistribute their binaries.
+  - Interactive authentication must be completed manually after installation.
+EOF
+}
+
+status_of() {
+    local bin="$1"
+    if command -v "${bin}" >/dev/null 2>&1; then
+        printf 'installed (%s)' "$(command -v "${bin}")"
+    else
+        printf 'not installed'
+    fi
+}
+
+install_claude() {
+    echo "Installing Anthropic Claude Code from official npm registry into ${NPM_CONFIG_PREFIX:-$HOME/.local/npm-global}..."
+    mkdir -p "${NPM_CONFIG_PREFIX:-$HOME/.local/npm-global}/bin"
+    npm install -g --no-audit --no-fund @anthropic-ai/claude-code
+    echo "Installed Claude Code: $(command -v claude)"
+    echo "Run 'claude' interactively to authenticate with your own Anthropic account or API key."
+}
+
+install_antigravity() {
+    echo "Installing Google Antigravity CLI (agy) from official Google installer..."
+    mkdir -p "${HOME}/.local/bin"
+    curl -fsSL https://antigravity.google/cli/install.sh | bash
+    if command -v agy >/dev/null 2>&1; then
+        echo "Installed Google Antigravity CLI: $(command -v agy)"
+    else
+        echo "Google Antigravity CLI installer completed. Verify ~/.local/bin is on PATH and run 'agy' to authenticate."
+    fi
+}
+
+list_runtimes() {
+    printf '%-14s %-12s %s\n' "RUNTIME" "COMMAND" "STATUS"
+    printf '%-14s %-12s %s\n' "claude" "claude" "$(status_of claude)"
+    printf '%-14s %-12s %s\n' "antigravity" "agy" "$(status_of agy)"
+}
+
+case "${1:-}" in
+    list)
+        list_runtimes
+        ;;
+    claude)
+        install_claude
+        ;;
+    antigravity)
+        install_antigravity
+        ;;
+    all)
+        install_claude
+        install_antigravity
+        ;;
+    -h|--help|"")
+        usage
+        ;;
+    *)
+        echo "Unknown runtime command: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
