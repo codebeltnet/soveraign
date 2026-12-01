@@ -132,6 +132,13 @@ Describe 'Post-deployment official runtime installer contract' {
         $script:Installer | Should -Match 'x86_64\|aarch64'
         $script:Installer | Should -Match 'verify_installed'
     }
+
+    It 'verifies all six supported runtimes by default in container smoke tests including post-replacement execution' {
+        $smokeScript = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'scripts/Test-SoveraignContainer.ps1') -Raw
+        $smokeScript | Should -Match "@\('codex', 'claude', 'antigravity', 'opencode', 'copilot', 'freebuff'\)"
+        $smokeScript | Should -Match 'Test-RuntimeExecutable'
+        $smokeScript | Should -Match "-Phase 'post-replacement'"
+    }
 }
 
 Describe 'Docker Compose autonomy, host isolation, and instance-scoped persistence defaults' {
@@ -155,9 +162,9 @@ Describe 'Docker Compose autonomy, host isolation, and instance-scoped persisten
         $script:Compose | Should -Match '(?m)^name:\s*\$\{COMPOSE_PROJECT_NAME:-\$\{SOVERAIGN_INSTANCE_NAME:-soveraign-agent\}\}'
     }
 
-    It 'defines persistent volumes, init, and explicit restart policy without :latest' {
+    It 'defines persistent volumes and explicit restart policy without redundant init or :latest' {
         $script:Compose | Should -Match 'restart:\s*unless-stopped'
-        $script:Compose | Should -Match 'init:\s*true'
+        $script:Compose | Should -Not -Match '(?m)^\s*init:\s*true\b'
         $script:Compose | Should -Match 'soveraign_home:/home/agent'
         $script:Compose | Should -Match 'soveraign_workspace:/workspace'
         $script:Compose | Should -Match 'soveraign_cache:/home/agent/\.cache'

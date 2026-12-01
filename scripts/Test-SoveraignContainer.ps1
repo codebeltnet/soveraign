@@ -5,7 +5,7 @@ param(
     [string] $ImageTag,
     [ValidateSet('amd64', 'arm64')]
     [string] $ExpectedArch,
-    [string[]] $RuntimeSmokeTargets = @('copilot', 'codex'),
+    [string[]] $RuntimeSmokeTargets = @('codex', 'claude', 'antigravity', 'opencode', 'copilot', 'freebuff'),
     [switch] $SkipRuntimeInstall,
     [string] $ExternalDockerHost
 )
@@ -231,16 +231,49 @@ helm version --short
     $rootGuardOut = & docker exec $c1 sudo -n soveraign-install-runtime codex 2>&1
     Assert-Condition ($LASTEXITCODE -ne 0 -and (($rootGuardOut -join "`n") -match 'Do not run soveraign-install-runtime as root')) 'soveraign-install-runtime refuses execution as root/sudo to protect persistent home ownership'
 
-    $installedBins = @()
-    if (-not $SkipRuntimeInstall -and $RuntimeSmokeTargets.Count -gt 0) {
-        $binMap = @{
-            codex       = 'codex'
-            claude      = 'claude'
-            antigravity = 'agy'
-            opencode    = 'opencode'
-            copilot     = 'copilot'
-            freebuff    = 'freebuff'
+    $installedRuntimes = @()
+    $binMap = @{
+        codex       = 'codex'
+        claude      = 'claude'
+        antigravity = 'agy'
+        opencode    = 'opencode'
+        copilot     = 'copilot'
+        freebuff    = 'freebuff'
+    }
+
+    function Test-RuntimeExecutable {
+        param(
+            [Parameter(Mandatory)][string] $ContainerName,
+            [Parameter(Mandatory)][string] $Runtime,
+            [Parameter(Mandatory)][string] $Bin,
+            [Parameter(Mandatory)][string] $Phase
+        )
+
+        $resolved = (Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', "command -v $Bin")) -join ''
+        $resolvedPath = $resolved.Trim()
+        Assert-Condition ($resolvedPath.StartsWith('/home/agent/')) "[$Phase] Runtime '$Runtime' executable '$Bin' resolves under persistent /home/agent ($resolvedPath)"
+
+        $verOut = (Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', "$Bin --version 2>/dev/null")) -join "`n"
+        $verLines = @($verOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' -and $_ -notmatch '^Download complete!' })
+        $verSummary = if ($verLines.Count -gt 0) { $verLines[0] } else { '' }
+        Assert-Condition ($verSummary -ne '') "[$Phase] Runtime '$Runtime' ($Bin --version) executes natively without credentials ($verSummary)"
+
+        # Primary operational runtimes: verify documented headless auth/CLI surface (zero credentials, zero inference)
+        if ($Runtime -ceq 'codex') {
+            $helpOut = (Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', 'codex login --help')) -join "`n"
+            Assert-Condition ($helpOut -match '--device-auth') "[$Phase] Primary runtime 'codex' exposes official --device-auth headless login option"
         }
+        elseif ($Runtime -ceq 'claude') {
+            $helpOut = (Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', 'claude auth --help')) -join "`n"
+            Assert-Condition ($helpOut -match '\blogin\b' -and $helpOut -match '\bstatus\b') "[$Phase] Primary runtime 'claude' exposes official auth login/status commands"
+        }
+        elseif ($Runtime -ceq 'antigravity') {
+            $helpOut = (Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', 'agy --help 2>&1 || true')) -join "`n"
+            Assert-Condition ($helpOut -match '--print' -and $helpOut -match '\bupdate\b') "[$Phase] Primary runtime 'antigravity' (agy) exposes documented headless/update CLI interface"
+        }
+    }
+
+    if (-not $SkipRuntimeInstall -and $RuntimeSmokeTargets.Count -gt 0) {
         foreach ($rt in $RuntimeSmokeTargets) {
             if (-not $binMap.ContainsKey($rt)) {
                 throw "Unsupported runtime smoke target '$rt'."
@@ -249,17 +282,13 @@ helm version --short
             $installOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', $rt)) -join "`n"
             Assert-Condition ($installOut -match "Verified '$rt': /home/agent/") "Official runtime '$rt' installed into persistent /home/agent and resolved cleanly"
 
-            # Verify binary runs --version without credentials or billable inference
-            if ($rt -cne 'freebuff') {
-                $verOut = (Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', "$bin --version")) -join "`n"
-                Assert-Condition ($verOut.Trim() -ne '') "Installed runtime '$rt' ($bin --version) operates natively without credentials"
-            }
+            Test-RuntimeExecutable -ContainerName $c1 -Runtime $rt -Bin $bin -Phase 'initial'
 
             # Verify independent update works cleanly
             $updateOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', 'update', $rt)) -join "`n"
             Assert-Condition ($updateOut -match "Verified '$rt': /home/agent/") "Official runtime '$rt' updates cleanly via soveraign-install-runtime update"
 
-            $installedBins += $bin
+            $installedRuntimes += [pscustomobject]@{ Runtime = $rt; Bin = $bin }
         }
     }
 
@@ -325,9 +354,8 @@ echo "SYSTEM_LAYER_RESET=OK"
         $persistOut -match 'SYSTEM_LAYER_RESET=OK'
     ) 'Persistent home, user customizations, and workspace survive container replacement while non-volume system changes reset cleanly'
 
-    foreach ($bin in $installedBins) {
-        $resolvedAfter = (Invoke-CheckedDocker @('exec', $c2, 'bash', '-lc', "command -v $bin")) -join ''
-        Assert-Condition ($resolvedAfter.Trim().StartsWith('/home/agent/')) "Post-deployment runtime '$bin' persists across container replacement ($($resolvedAfter.Trim()))"
+    foreach ($entry in $installedRuntimes) {
+        Test-RuntimeExecutable -ContainerName $c2 -Runtime $entry.Runtime -Bin $entry.Bin -Phase 'post-replacement'
     }
 
     # 15. Optional external Docker engine check (when explicitly authorized)
