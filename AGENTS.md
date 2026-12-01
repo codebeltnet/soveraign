@@ -38,15 +38,27 @@ All architectural, operational, and implementation decisions are governed by fiv
 - **Runner policy:** Use explicit, fixed GitHub runner versions (`ubuntu-26.04`, `ubuntu-26.04-arm`, `windows-2025`). Never use floating `ubuntu-latest` or `windows-latest` labels.
 - **Native verification:** Build and test `linux/amd64` and `linux/arm64` on native runners; do not rely on QEMU for release verification.
 - **Build-once promotion:** Assemble multi-architecture OCI manifests from verified architecture-specific digests and promote verified digests without rebuilding.
-- **Action pinning:** Pin third-party GitHub Actions by full commit SHA with a trailing version comment. Reference Codebelt-owned GitHub Actions using appropriate release tags rather than mandatory SHA pinning.
-- **Registry visibility:** Keep image publication private (`ghcr.io/codebeltnet/soveraign`) unless explicitly authorized to make artifacts public.
-- **No automatic production updates:** Releases create draft GitHub Releases and require explicit human approval for promotion.
+- **Action pinning:** Pin third-party GitHub Actions by full commit SHA with a trailing version comment. Reference Codebelt-owned GitHub Actions (`codebeltnet/git-checkout@v1`, `codebeltnet/install-dotnet@v3`, `codebeltnet/oci-artifact-verify@v1`) by release tags rather than mandatory SHA pinning.
+- **No automatic production updates:** Releases create draft GitHub Releases. Publication requires a human to publish the release and approve the `Production` environment.
+
+## Release Engineering and Distribution
+
+The authoritative reference is [docs/release.md](docs/release.md). These rules are durable. Do not reintroduce alternatives:
+
+- **One methodology:** Follow the Codebelt lifecycle (as in `codebeltnet/docfx` and `codebeltnet/csrun`) with exactly four workflows: `pr.yml`, `container.yml` (reusable), `release.yml` (tag push), and `deploy.yml` (release `published` or recovery dispatch from `main`). Release logic lives in `scripts/SoveraignRelease.psm1`, invoked through `scripts/Invoke-SoveraignRelease.ps1`.
+- **Registries:** Docker Hub (`docker.io/codebeltnet/soveraign`) is the sole public registry. Never use GHCR or any intermediate registry. GitHub Actions artifacts carry verified outputs between workflows. GitHub Releases carry release evidence.
+- **Tags:** MinVer is the only version source. Stable releases publish `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH`. Prereleases publish only their complete version. Never publish `latest`, or tags derived from commits, run IDs, timestamps, or digests. Never publish architecture-specific staging tags.
+- **Immutability:** Exact version tags are never overwritten. Floating tags never regress to an older release. Do not add retagging or release-overwrite capabilities. (The v0.1.0 re-tag is a documented one-time exception.)
+- **Build once:** Never rebuild a verified release. If a retained artifact expires, fail transparently and ship a new patch release.
+- **Credentials:** Docker Hub credentials (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`, `Production` environment secrets) exist only in the `deploy.yml` publish job. They stay in `~/.docker/config.json` until promotion, `actions/attest` (`push-to-registry: true`, subject `docker.io/codebeltnet/soveraign`), and attestation verification have all finished.
+- **Attestations:** Keep BuildKit SBOM and SLSA provenance embedded per platform, plus GitHub-signed attestations for the index and each platform manifest. Do not add Cosign, Notary, or other signing infrastructure without a demonstrated requirement.
+- **Coverage:** Keep 100% Pester code coverage of the release tooling (`./tests/Invoke-UnitTests.ps1`).
 
 ## Verification
 
 Before submitting a pull request:
 
-1. Run unit and contract tests: `pwsh -NoProfile -Command "Invoke-Pester ./tests/Soveraign.Tests.ps1 -Output Detailed"`
+1. Run unit and contract tests with the 100% release-tooling coverage gate: `pwsh -NoProfile -File ./tests/Invoke-UnitTests.ps1`
 2. Verify version calculation: `pwsh -NoProfile -File ./scripts/Get-SoveraignVersion.ps1`
 3. Build and smoke-test the container natively on the current architecture:
    - `pwsh -NoProfile -File ./scripts/Build-SoveraignImage.ps1 -Load`

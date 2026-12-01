@@ -139,8 +139,14 @@ Soveraign explicitly separates four lifecycles (detailed further in [docs/operat
 
 ### ADR-006: Standalone MinVer and Build-Once Native Multi-Arch Promotion
 
-- **Decision:** Version the repository with standalone `minver-cli` in `.config/dotnet-tools.json` (`--tag-prefix v`) without placeholder `.csproj` files. Build and smoke-test `linux/amd64` (`ubuntu-26.04`) and `linux/arm64` (`ubuntu-26.04-arm`) on native GitHub runners, assemble the multi-arch OCI index strictly from verified immutable digests, publish privately to GHCR, attest provenance and SBOMs, pin third-party Actions by full commit SHA while referencing Codebelt-owned Actions by release tag, and require human approval for promotion.
+- **Decision:** Version the repository with standalone `minver-cli` in `.config/dotnet-tools.json` (`--tag-prefix v`) without placeholder `.csproj` files. Build and smoke-test `linux/amd64` (`ubuntu-26.04`) and `linux/arm64` (`ubuntu-26.04-arm`) once each on native GitHub runners. Assemble the multi-arch OCI index offline from the exact verified archives without rebuilding. Pin third-party Actions by full commit SHA and reference Codebelt-owned Actions by release tag. Require human approval for publication (see ADR-008).
 - **Rationale:** Eliminates QEMU verification blind spots, prevents drift between tested and published artifacts, preserves Codebelt CI/CD standards, and enforces human-gated releases.
+
+### ADR-008: Docker Hub Distribution with Semantic Version Tags (Codebelt Release Lifecycle)
+
+- **Decision:** Distribute publicly through Docker Hub only (`docker.io/codebeltnet/soveraign`), following the Codebelt `pr.yml` / `container.yml` / `release.yml` / `deploy.yml` lifecycle used by `codebeltnet/docfx` and `codebeltnet/csrun`. GitHub Actions artifacts transfer verified outputs, and GitHub Releases plus the `Production` environment gate publication. Stable releases publish `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH`, and prereleases only their complete version. Exact tags are immutable, floating tags never regress, and `latest` is never published. BuildKit SBOM and SLSA provenance stay embedded per platform, and GitHub-signed attestations are pushed to Docker Hub after promotion. The v0.1.0 GHCR-based design is superseded.
+- **Rationale:** GHCR duplicated the registry without adding capability for a public image and required staging tags. Docker Hub lets consumers pull anonymously. Reusing the Codebelt lifecycle avoids yet another release methodology. Build-once promotion keeps the tested and published content identical by digest.
+- **Consequences:** Release tooling lives in `scripts/SoveraignRelease.psm1` with 100% Pester coverage. Expired release artifacts cannot be rebuilt and require a new patch release. Operators maintain the `Production` environment and the Docker Hub credentials (see [docs/release.md](release.md)).
 
 ### ADR-007: Identity-First Attribution Provisioning and Separation from Workflow Tooling
 

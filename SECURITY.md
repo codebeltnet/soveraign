@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Soveraign is currently developed in a private repository (`codebeltnet/soveraign`).
+Soveraign is developed in the public repository `codebeltnet/soveraign` and distributed through Docker Hub (`docker.io/codebeltnet/soveraign`). Published images carry GitHub-signed build provenance attestations, and embedded SBOM and SLSA provenance. See [docs/release.md](docs/release.md).
 
 If you discover a security vulnerability, credential leak, or privilege-boundary defect:
 
@@ -10,7 +10,7 @@ If you discover a security vulnerability, credential leak, or privilege-boundary
 2. Report the finding directly to the repository maintainers via GitHub Security Advisories (Private Vulnerability Reporting) or through the internal Codebelt security channel.
 3. Include reproduction steps, affected image digest or commit SHA, and potential impact.
 
-Maintainers will acknowledge reports promptly and coordinate remediation and disclosure before any public release.
+Maintainers will acknowledge reports promptly and coordinate remediation and disclosure.
 
 ## Security Boundaries and Scope
 

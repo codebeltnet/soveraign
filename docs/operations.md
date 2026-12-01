@@ -223,7 +223,7 @@ Soveraign never auto-updates running deployments. Upgrade intentionally:
 
 1. Review [CHANGELOG.md](../CHANGELOG.md) and [docs/compatibility.md](compatibility.md) for breaking changes or migration notes.
 2. Back up `<instance>_soveraign_home` and `<instance>_soveraign_workspace` before major or minor upgrades.
-3. Update `SOVERAIGN_IMAGE` in your private `.env` file to a verified release tag or immutable digest (e.g., `ghcr.io/codebeltnet/soveraign:0.1.0@sha256:...`).
+3. Update `SOVERAIGN_IMAGE` in your private `.env` file to an exact Docker Hub release or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.0` or `docker.io/codebeltnet/soveraign:0.1.0@sha256:...`). Optionally verify it first with `gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.0 --repo codebeltnet/soveraign`. Floating tags (`0.1`, `0`) never trigger replacement on their own. A running container changes only when you pull and recreate it.
 4. Pull and recreate the container while keeping volumes attached:
    ```bash
    docker compose -f docker/compose.yaml --env-file .env pull
