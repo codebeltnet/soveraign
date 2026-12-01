@@ -1,21 +1,33 @@
 # Repository Instructions
 
-## Mission and Boundaries
+## Mission and Foundational Principles
 
 Soveraign is a sovereign, self-hosted, identity-first foundation for persistent digital colleagues.
 
-- Keep the repository completely independent of any specific agent identity, personal credentials, private hostnames, or deployment topology.
+All architectural, operational, and implementation decisions are governed by four foundational principles:
+
+1. **Maximum autonomy. Absolute sovereignty.** Constrain the environment, not the agent. Inside its container, the agent can perform ordinary engineering work, install software, modify its environment, execute commands, and resolve unforeseen problems without unnecessary interactive permission prompts. The operator retains authority over infrastructure, external resource grants, credentials, lifecycle management, and emergency intervention.
+2. **Persistent identity. Ephemeral execution.** An agent is a persistent identity, not a continuously running AI process. Its identity, configuration, memory, credentials, workspaces, and task history must survive container replacement. The execution environment remains available while individual AI processes are invoked on demand. *An agent is never done. A task is done.*
+3. **File first. Infrastructure on merit.** Default to ordinary files, directories, and persistent volumes. Do not introduce databases, message brokers, distributed caches, object storage dependencies, or other infrastructure prematurely. Optional remote backups must never become operational dependencies.
+4. **Deterministic where possible. Agentic where necessary.** Use deterministic software engineering for operations that do not require intelligence. Prefer PowerShell 7 and modern .NET/C# (including file-based C# applications where appropriate) over Python for automation, provisioning, validation, and future orchestration. Invoke AI agents only when reasoning is necessary; avoid unnecessary token consumption, recursive delegation, unbounded retries, and AI-driven coordination that can be implemented deterministically.
+
+## Repository Boundaries
+
+- Keep the repository completely independent of any specific agent deployment, personal accounts, credentials, private hostnames, or deployment topology.
 - Never commit secrets, OAuth tokens, API keys, SSH private keys, or personal agent configuration.
 - Prefer established technologies, minimal coherent implementations, and explicit documentation over speculative abstractions.
-- Do not implement out-of-scope components (orchestration platforms, identity providers, distributed memory services, REST APIs, web dashboards, custom agent runtimes, or multiple OCI image variants) unless explicitly approved.
+- Do not implement out-of-scope components (custom AI harnesses or inference gateways, authentication brokers, distributed orchestration platforms, centralized schedulers, custom REST/gRPC APIs, databases, message brokers, ACP/AG-UI/A2A implementations, custom memory engines, web dashboards, browser automation infrastructure, native Windows provisioning, custom permission engines or command allowlists, or multiple OCI image variants) unless explicitly approved.
+- External agent projects (such as OpenBot, OpenClaw, or Hermes Agent) may serve as architectural inspiration, but must never become dependencies.
 
 ## Engineering Conventions
 
-- **Primary automation:** PowerShell 7 (`pwsh`) with `Set-StrictMode -Version Latest` and `$ErrorActionPreference = 'Stop'`.
+- **Primary automation:** PowerShell 7 (`pwsh`) with `Set-StrictMode -Version Latest` and `$ErrorActionPreference = 'Stop'`, complemented by modern .NET/C# (including file-based C# applications where appropriate).
 - **Versioning:** Standalone `minver-cli` managed via `.config/dotnet-tools.json` with `--tag-prefix v`. Do not add a placeholder `.csproj` solely for version calculation.
 - **Image foundation:** Maintain one curated Ubuntu 26.04 LTS (`ubuntu:26.04`) image supporting native `linux/amd64` and `linux/arm64`.
 - **Native architecture discipline:** Verify native `amd64` and `arm64` support for every included tool and runtime. Never silently substitute emulation or unofficial builds.
-- **Third-party runtime licensing:** Verify redistribution rights before bundling any agent runtime in `docker/Dockerfile`. Where redistribution is restricted or impractical, use `docker/scripts/soveraign-install-runtime` and document it in `docs/runtimes.md`.
+- **Administrative autonomy inside container boundaries:** Retain the dedicated non-root `agent` user (`1000:1000`) with passwordless `sudo` inside the container, `privileged: false`, and Docker's normal capability restrictions and default confinement. Never expose the host Docker socket, host management credentials, or unrelated host files by default.
+- **Separated runtime provisioning:** Keep official AI agent runtimes out of `docker/Dockerfile`. Provision all supported official runtimes post-deployment from their official upstream channels into persistent `~/.local` via `docker/scripts/soveraign-install-runtime`, and document them in `docs/runtimes.md`. Never trigger vendor downloads during ordinary container startup.
+- **Instance-scoped persistence:** Scope Docker Compose project names and persistent named volumes per instance (`SOVERAIGN_INSTANCE_NAME` / `COMPOSE_PROJECT_NAME`) so independently deployed instances cannot accidentally share writable authentication or session state.
 - **Compatibility contract:** Preserve documented environment variables, persistent-state layout, entrypoint behavior, and operational commands described in `docs/compatibility.md`. Breaking changes require a major release and migration notes.
 
 ## Git and CI/CD Policy
@@ -24,7 +36,7 @@ Soveraign is a sovereign, self-hosted, identity-first foundation for persistent 
 - **Runner policy:** Use explicit, fixed GitHub runner versions (`ubuntu-26.04`, `ubuntu-26.04-arm`, `windows-2025`). Never use floating `ubuntu-latest` or `windows-latest` labels.
 - **Native verification:** Build and test `linux/amd64` and `linux/arm64` on native runners; do not rely on QEMU for release verification.
 - **Build-once promotion:** Assemble multi-architecture OCI manifests from verified architecture-specific digests and promote verified digests without rebuilding.
-- **Action pinning:** Pin external GitHub Actions by full commit SHA with a trailing version comment.
+- **Action pinning:** Pin third-party GitHub Actions by full commit SHA with a trailing version comment. Reference Codebelt-owned GitHub Actions using appropriate release tags rather than mandatory SHA pinning.
 - **Registry visibility:** Keep image publication private (`ghcr.io/codebeltnet/soveraign`) unless explicitly authorized to make artifacts public.
 - **No automatic production updates:** Releases create draft GitHub Releases and require explicit human approval for promotion.
 
