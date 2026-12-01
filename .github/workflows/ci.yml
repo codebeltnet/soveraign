@@ -71,9 +71,12 @@ jobs:
 
   containers:
     uses: ./.github/workflows/container.yml
+    permissions:
+      contents: read
+      packages: write
     with:
       push-by-digest: false
-      runtime-smoke-targets: ${{ inputs.runtime_smoke_targets || 'codex,claude,antigravity,opencode,copilot,freebuff' }}
+      runtime-smoke-targets: ${{ github.event.inputs.runtime_smoke_targets || 'codex,claude,antigravity,opencode,copilot,freebuff' }}
 
   quality-gate:
     name: Required quality gate
