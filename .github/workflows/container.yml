@@ -44,7 +44,7 @@ jobs:
           fetch-tags: true
 
       - name: Install .NET SDK for MinVer tool execution
-        uses: codebeltnet/install-dotnet@415eab9a7c6dc6f95c54be26c79c33105d738051 # v3.2.0
+        uses: codebeltnet/install-dotnet@v3.2.0
         with:
           versionPrecision: patch
 
