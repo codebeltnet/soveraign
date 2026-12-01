@@ -1,21 +1,49 @@
 # Architecture and Foundational Principles
 
-## 1. Foundational Principles
+## 1. Governing Foundational Principles
 
-Every architectural, operational, and implementation decision in Soveraign is governed by twelve foundational principles:
+Four foundational principles govern every architectural, operational, and implementation decision in Soveraign. These are binding design decisions, not merely aspirational statements:
 
-1. **Sovereignty:** Execution infrastructure, configuration, and persistent state are controlled by the human supervisor.
-2. **Independent identity:** Every agent is independently identifiable and operates with its own appropriately provisioned accounts.
-3. **Identity continuity:** An agent's identity survives changes in models, runtimes, infrastructure, and underlying implementations.
-4. **Explicit sharing:** Resources are deliberately shared with agents using standard authorization mechanisms, analogous to sharing resources with human colleagues.
-5. **Deny by default:** Agents do not implicitly inherit the supervisor's permissions, credentials, files, or connected services.
-6. **Transparency:** Supervisors can inspect agent activity, accessible resources, configuration, and persistent state directly.
-7. **Segregation of duties:** Responsibilities, privileges, implementation, verification, and approval are separated where appropriate.
-8. **Human authority:** Agents cannot independently elevate privileges, expand authorization, or bypass human approval requirements.
-9. **Provider independence:** No mandatory AI provider, subscription, model, agent runtime, or commercial orchestration platform.
-10. **Portability:** Support heterogeneous execution environments while preserving identity and working state.
-11. **Engineering discipline:** Semantic versioning, backward compatibility, reproducibility, automated verification, and controlled releases are first-class requirements.
-12. **Pragmatism:** Prefer established technologies and straightforward implementations over speculative abstractions and premature complexity.
+### 1.1 Maximum autonomy. Absolute sovereignty.
+
+*Constrain the environment, not the agent.*
+
+An agent must be able to perform ordinary engineering work, install software, modify its container environment, execute commands, and resolve unforeseen problems without unnecessary interactive permission prompts.
+
+The human operator retains absolute authority over the underlying host infrastructure, external resource grants, credentials, container lifecycle management, network boundaries, and emergency intervention.
+
+### 1.2 Persistent identity. Ephemeral execution.
+
+*An agent is never done. A task is done.*
+
+An agent is a persistent identity, not a continuously running AI process. Its identity, configuration, memory, credentials, workspaces, and task history must survive container replacement.
+
+The execution environment remains available indefinitely while individual AI processes are invoked on demand — consuming zero inference tokens merely by being idle.
+
+### 1.3 File first. Infrastructure on merit.
+
+Default to ordinary files, directories, and persistent volumes.
+
+Do not introduce databases, message brokers, distributed caches, object storage dependencies, or other infrastructure prematurely. Learn from practical hands-on usage before selecting additional persistence technologies, introducing infrastructure only when demonstrated requirements justify it or the maintainer explicitly requests it. Optional remote backups must never become operational dependencies.
+
+### 1.4 Deterministic where possible. Agentic where necessary.
+
+Use deterministic software engineering for operations that do not require intelligence.
+
+Prefer PowerShell 7 and modern .NET/C# — including file-based C# applications where appropriate — over Python for automation, provisioning, validation, and future orchestration.
+
+Invoke AI agents only when reasoning is genuinely necessary. Avoid unnecessary token consumption, recursive delegation, unbounded retries, and AI-driven coordination that could be implemented deterministically.
+
+### Supporting Architectural Invariants
+
+These operational invariants reinforce the four governing principles:
+
+- **Independent operational identity:** Agents are independently identifiable with their own workspaces, Git identities, mailboxes, and scoped resource grants, separate from AI subscription ownership.
+- **Identity continuity:** An agent's identity survives changes in models, runtimes, container images, and underlying hosts.
+- **Deny by default on external and host resources:** Agents never implicitly inherit the operator's host files, SSH keys, Docker daemon socket, or external permissions; every external grant is explicit.
+- **Transparency & human authority:** Operators can inspect all persisted state directly and intervene at the host level at any time; agents cannot disable external lifecycle controls or expand their own infrastructure grants.
+- **Provider independence & portability:** No mandatory AI provider, model, runtime, or commercial orchestration platform; one portable OCI foundation supporting native `linux/amd64` and `linux/arm64`.
+- **Engineering discipline:** Standalone semantic versioning, explicit compatibility contracts, native multi-architecture verification, and controlled human-approved promotion.
 
 ## 2. Ubiquitous Language
 
@@ -23,76 +51,79 @@ Soveraign establishes the following conceptual vocabulary for documentation, con
 
 | Concept | Definition |
 |---|---|
-| **Supervisor** | Human accountable for an agent's lifecycle, responsibilities, and authorization. |
+| **Operator / Supervisor** | Human accountable for infrastructure, lifecycle control, external grants, and agent supervision. |
 | **Agent** | Independently identifiable, persistent digital colleague. |
 | **Personality** | An agent's behavioral instructions, values, communication style, and preferences. |
-| **Instance** | An execution environment associated with an agent. |
-| **Runtime** | Software through which an agent reasons and performs work, such as Codex or Claude Code. |
-| **Workspace** | Files, repositories, and other working resources associated with an instance. |
-| **Grant** | Explicit authorization to access a resource or perform an operation. |
-| **Task** | A unit of work assigned to an agent. |
+| **Instance** | An isolated execution environment (container + instance-scoped persistent volumes) associated with an agent. |
+| **Runtime** | Official, unmodified AI CLI software through which an agent reasons and performs work (e.g., Codex, Claude Code, Antigravity CLI, OpenCode, Copilot CLI, Freebuff). |
+| **Workspace** | Files, repositories, and working resources associated with an instance. |
+| **Grant** | Explicit authorization to access an external resource or perform a privileged infrastructure operation. |
+| **Task** | A bounded unit of work assigned to an agent. |
 | **Activity** | An attributable record of an agent's actions. |
 
 Key conceptual invariants:
 
-- An **Agent** may operate across multiple **Instances** on heterogeneous machines.
-- Multiple **Agents** may coexist within the same host infrastructure while maintaining independent identities and authorization boundaries.
+- An **Agent** may operate across multiple **Instances** on heterogeneous machines, each with independently scoped writable volumes.
+- Multiple **Agents** may coexist on the same host infrastructure while maintaining independent identities, volumes, and external authorization boundaries.
 - **A model is not an agent's identity.** Changing models, providers, or runtimes does not change who the agent is.
-- In the initial release, these concepts remain architectural vocabulary and directory/configuration conventions. Soveraign deliberately avoids introducing a domain model, database, or application layer solely to represent them.
+- In v0.1.0, these concepts remain architectural vocabulary and file/directory conventions. Soveraign deliberately avoids introducing a database, domain service, or control-plane API solely to represent them.
 
-## 3. Independent Agent Identity Model
+## 3. Independent Operational Identity vs. Subscription Ownership
 
-Agents are onboarded analogously to independent human colleagues. Where supported and permitted by each service's terms and licensing, each agent should have its own:
+An agent's **operational identity** and its **AI subscription owner** are distinct concepts:
 
-- Operating system account (`agent` inside its dedicated container instance, or a dedicated OS user on future native hosts).
-- Email address and mailbox.
-- Source control identity (dedicated machine user, GitHub App, or scoped service account with clear bot/agent attribution).
-- Calendar, document storage, and application accounts where explicitly required.
-- Dedicated authentication credentials and SSH keys (stored only in the agent's persistent state, never committed to Git or baked into images).
-- Dedicated workspace and persistent memory.
+- **Operational identity** establishes who performed engineering actions and which external resources are accessible. Where appropriate and permitted, each agent has its own container OS user (`agent`), Git identity, SSH keys, mailbox, scoped GitHub machine user or App, dedicated workspace, and persistent memory.
+- **AI subscription ownership** governs who is authorized to pay for and consume model inference via an official runtime. An operator may authenticate supported official AI runtimes inside an instance using their own authorized subscription where permitted by the provider's terms, or using scoped API credentials. See [docs/runtimes.md](runtimes.md) for detailed provider terms, delegation boundaries, and unresolved compliance considerations.
 
 Identity governance rules:
 
-- **Appropriate identity mechanisms:** Use dedicated user accounts, machine users, GitHub Apps, service principals, managed identities, or workload identities as appropriate for each platform.
-- **Provider compliance:** Never assume consumer accounts or subscriptions permit autonomous automation; respect each provider's licensing and terms of service.
-- **Transparent identification:** Agent identities should be transparently identifiable as agents where appropriate and must never falsely impersonate human beings.
-- **Real security boundaries:** Prompt-based restrictions are not security boundaries. Access restrictions are enforced via OS permissions, container isolation, service-level grants, and least-privilege credentials.
-- **Revocation vs. deletion:** Revoking an agent's access grant to an external resource prevents future access, but is distinct from deleting information already retained inside the agent's persistent workspace, conversation history, or memory. Supervisors must handle retention and purge explicitly when offboarding or revoking sensitive access.
-- **Product independence:** Specific agent deployments (such as Aicia, the first real-world deployment of Soveraign) keep their personal identity files, topology, and sharing grants completely outside this reusable repository.
+- **Transparent identification:** Agent operational identities should be clearly identifiable as agents where appropriate and must never falsely impersonate human beings.
+- **Real security boundaries:** Prompt-based restrictions are not security boundaries. Boundaries are enforced via container isolation, host resource denial, instance-scoped volumes, network controls, and service-level grants.
+- **Revocation vs. deletion:** Revoking an external resource grant stops future access, but does not erase data already written to persistent volumes. Operators must audit and purge retained files explicitly when offboarding or revoking sensitive access.
+- **Repository independence:** Specific agent deployments keep their personal identity files, accounts, host addresses, topology, and resource grants completely outside this reusable repository.
 
-## 4. Architectural Decision Records (ADRs)
+## 4. Lifecycle Separation
+
+Soveraign explicitly separates four lifecycles (detailed further in [docs/operations.md](operations.md)):
+
+1. **Agent identity lifecycle:** Long-lived across machines, container replacements, and runtime changes.
+2. **Execution environment lifecycle:** Long-lived idle container (`tini` + `sleep infinity`) managed via Docker Compose and host controls; replaced cleanly on image upgrades while volumes persist.
+3. **Individual AI process lifecycle:** Ephemeral; launched on demand inside `tmux` or a script, consuming inference tokens only while actively executing.
+4. **Task lifecycle:** Bounded unit of work with durable file-based outputs (commits, branches, notes, artifacts) that outlive both individual AI processes and container replacements.
+
+## 5. Architectural Decision Records (ADRs)
 
 ### ADR-001: Single Curated Ubuntu 26.04 LTS Image
 
-- **Decision:** Base Soveraign on the official `ubuntu:26.04` (Resolute) OCI image and maintain one curated development image supporting native `linux/amd64` and `linux/arm64`.
-- **Rationale:** Interactive development and agent CLIs depend on glibc, full ICU globalization, standard terminal libraries, and native package availability. Alpine and chiseled runtime images introduce friction and compatibility gaps for developer workflows. Maintaining one curated image avoids combinatorial matrix bloat during initial development.
-- **Consequences:** Image size is larger than a minimal runtime container, trading footprint for broad native compatibility and predictable behavior.
+- **Decision:** Base Soveraign on official `ubuntu:26.04` (Resolute) and maintain one curated engineering image supporting native `linux/amd64` and `linux/arm64`.
+- **Rationale:** Developer toolchains and official agent CLIs depend on glibc, full ICU globalization, standard terminal libraries, and native package availability. Maintaining one reusable image avoids combinatorial variant sprawl.
+- **Consequences:** Image size is larger than a minimal runtime container, trading footprint for broad native compatibility and predictable engineering ergonomics.
 
 ### ADR-002: Dual Supported .NET SDKs (10 LTS and 11 STS) via Official Resolute Stages
 
 - **Decision:** Copy `/usr/share/dotnet` from official `mcr.microsoft.com/dotnet/sdk:10.0-resolute` and `mcr.microsoft.com/dotnet/sdk:11.0-resolute` multi-arch images onto `ubuntu:26.04` with native Ubuntu ICU (`libicu78`) and TLS libraries.
-- **Rationale:** Both upstream images target Ubuntu 26.04 (`resolute`) glibc natively on `amd64` and `arm64`, ensuring exact ABI alignment without obsolete SDK versions or third-party scripts.
+- **Rationale:** Both upstream images target Ubuntu 26.04 (`resolute`) glibc natively on `amd64` and `arm64`, ensuring exact ABI alignment for modern .NET/C# development and automation.
 - **Consequences:** Both `net10.0` (LTS) and `net11.0` (STS) compile and execute natively with full globalization support.
 
-### ADR-003: License-Aware Agent Runtime Packaging
+### ADR-003: Separation of Engineering Environment Image and Official Agent Runtime Provisioning
 
-- **Decision:** Pre-install official agent runtimes whose licenses explicitly permit redistribution (`@openai/codex` Apache-2.0, `opencode-ai` MIT, `@github/copilot` GitHub Copilot CLI License, `freebuff` MIT). Provide an explicit post-deployment installer (`soveraign-install-runtime`) for proprietary, redistribution-restricted runtimes (`@anthropic-ai/claude-code` and Google Antigravity CLI `agy`), installing them into the agent's persistent `~/.local` directory.
-- **Rationale:** Bundling All-Rights-Reserved proprietary binaries in a distributable OCI image violates vendor redistribution terms. Installing them into persistent `~/.local` preserves legal compliance while surviving container upgrades.
-- **Consequences:** Automated CI tests verify pre-installed CLIs and the post-deployment installer interface without redistributing proprietary binaries or requiring credentials.
+- **Decision:** Exclude all AI agent runtimes from `docker/Dockerfile` — including permissively licensed runtimes — and provision every supported official runtime (`codex`, `claude`, `antigravity`, `opencode`, `copilot`, `freebuff`) explicitly post-deployment via `soveraign-install-runtime` from its official upstream channel into persistent `~/.local`.
+- **Rationale:** Separating the immutable engineering environment from fast-moving third-party AI runtimes eliminates redistribution ambiguity across both proprietary and permissively licensed CLIs, decouples runtime updates from OCI image rebuilds, keeps the base image free of vendor binaries and startup network calls, and lets each instance install only the runtimes it actually needs.
+- **Consequences:** Containers start immediately without vendor downloads or credentials. Selected runtimes install into `/home/agent/.local` and survive container replacement.
 
-### ADR-004: Non-Root Runtime Execution and Dynamic Identity Injection
+### ADR-004: Non-Root Execution with Passwordless In-Container `sudo` and Dynamic Identity Injection
 
-- **Decision:** Remove Ubuntu's default `ubuntu` user, create dedicated non-root user `agent` (`1000:1000`), run `tini` as PID 1, and apply agent identity configuration (`SOVERAIGN_AGENT_NAME`, `SOVERAIGN_GIT_USER_NAME`, `SOVERAIGN_GIT_USER_EMAIL`, optional read-only `/etc/soveraign/identity`) at container startup via `docker/entrypoint.sh`.
-- **Rationale:** Eliminates root runtime privilege and allows one immutable image to serve any number of distinct agents without rebuilding or leaking personal data into image layers.
-- **Consequences:** Host bind mounts must align with UID/GID `1000:1000`, while Docker named volumes automatically inherit `1000:1000` ownership from the image.
+- **Decision:** Retain dedicated non-root user `agent` (`1000:1000`), grant passwordless `sudo` inside the container (`/etc/sudoers.d/agent`), run containers with `privileged: false` and Docker's normal default capability set and confinement (omitting `no-new-privileges:true` and `cap_drop: [ALL]`), use `tini` as PID 1, and inject operational identity via `docker/entrypoint.sh`.
+- **Rationale:** Enforces *Maximum autonomy. Absolute sovereignty.* Ordinary engineering work runs cleanly as `agent` (`1000:1000`) with predictable volume ownership, while legitimate administrative operations (`sudo apt-get install`, system tooling configuration) succeed inside the container without interactive prompts or custom permission engines — without granting host administrative authority.
+- **Consequences:** System-level changes outside persistent volumes survive ordinary restarts but do not persist across container replacement; reproducible provisioning scripts should capture any needed host-package additions. Host isolation relies on `privileged: false`, default container confinement, no host Docker socket, and optionally VM isolation for stronger kernel boundaries.
 
-### ADR-005: SSH + Docker + `tmux` Access Model Without Container Ports
+### ADR-005: Instance-Scoped Persistence and Lightweight SSH + Docker + `tmux` Lifecycle
 
-- **Decision:** Expose no network ports from the container by default. Supervisors SSH to the host, enter the container with `docker exec`, and attach to persistent `tmux` sessions.
-- **Rationale:** Reuses established host authentication and firewall controls, avoids running an extra SSH daemon inside the container, and keeps the initial surface minimal.
-- **Consequences:** Live processes survive workstation disconnects via `tmux`, while container replacement or host reboot cleanly restarts the container without claiming live-process migration.
+- **Decision:** Scope Docker Compose project names, container names, networks, and named volumes per instance via `SOVERAIGN_INSTANCE_NAME` (or `COMPOSE_PROJECT_NAME`). Run `sleep infinity` under `tini` with no exposed container ports; operators connect via SSH to the host, `docker exec`, and `tmux`, and exercise lifecycle control/kill switches from the host.
+- **Rationale:** Prevents independent instances (even of the same logical agent) from accidentally sharing writable authentication or session state, keeps idle token consumption at zero, avoids premature control planes, and relies on proven infrastructure tools.
+- **Consequences:** Live processes survive terminal disconnection via `tmux`, while container replacement or host reboot cleanly restarts an idle container with persistent volumes intact.
 
 ### ADR-006: Standalone MinVer and Build-Once Native Multi-Arch Promotion
 
-- **Decision:** Version the repository using standalone `minver-cli` in `.config/dotnet-tools.json` (`--tag-prefix v`) with zero placeholder `.csproj`. Build and smoke-test `linux/amd64` (`ubuntu-26.04`) and `linux/arm64` (`ubuntu-26.04-arm`) on native GitHub runners, assemble the multi-arch OCI index strictly from verified immutable digests, publish privately to GHCR, attest provenance and SBOMs, and gate production promotion on explicit human approval.
-- **Rationale:** Eliminates QEMU verification blind spots, prevents drift between tested and published artifacts, and establishes a strict SemVer compatibility contract.
+- **Decision:** Version the repository with standalone `minver-cli` in `.config/dotnet-tools.json` (`--tag-prefix v`) without placeholder `.csproj` files. Build and smoke-test `linux/amd64` (`ubuntu-26.04`) and `linux/arm64` (`ubuntu-26.04-arm`) on native GitHub runners, assemble the multi-arch OCI index strictly from verified immutable digests, publish privately to GHCR, attest provenance and SBOMs, pin third-party Actions by full commit SHA while referencing Codebelt-owned Actions by release tag, and require human approval for promotion.
+- **Rationale:** Eliminates QEMU verification blind spots, prevents drift between tested and published artifacts, preserves Codebelt CI/CD standards, and enforces human-gated releases.

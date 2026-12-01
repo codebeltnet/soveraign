@@ -1,41 +1,48 @@
-# Roadmap, Windows Strategy, and Non-Goals
+# Roadmap, Staged Evolution, and Explicit Non-Goals
 
-## 1. Native Windows Strategy (Future Scope)
+*Start small. Learn hands-on. Evolve on merit.*
 
-Native Windows development is part of Soveraign's long-term vision but is intentionally outside the initial Linux container release.
+## 1. Staged Operational Progression
 
-### Preferred Future Architecture
+Soveraign evolves strictly from demonstrated operational experience:
 
-- **Dedicated Windows Virtual Machine:** Run each Windows agent instance inside a dedicated Windows VM rather than sharing the supervisor's workstation.
-- **Independent OS account:** Provision a dedicated non-administrator Windows user account for the agent.
-- **PowerShell-based reproducible provisioning:** Provision SDKs, tooling, and configuration declaratively via PowerShell 7 scripts and WinGet/official packages.
-- **Equivalent official agent runtimes:** Support official native Windows distributions of supported agent CLIs.
-- **Native Windows SDKs and persistent state:** Install native Windows .NET LTS/STS SDKs, C++/MSBuild tooling, and isolated persistent workspace/profile storage.
+1. **Stage 1 — Manual task execution (v0.1.0):** Sovereign container workspace, instance-scoped persistent volumes, post-deployment official runtimes, SSH + `docker exec` + `tmux`, and host-controlled lifecycle/kill switches.
+2. **Stage 2 — Scheduled deterministic execution (future):** Simple deterministic PowerShell 7 / .NET scripts triggered by host-level timers (`systemd` timers or cron) that invoke official runtimes only when reasoning is needed.
+3. **Stage 3 — Event-driven execution on durable files (future):** File-based task queues and durable state transitions without introducing premature databases or brokers.
+4. **Stage 4 — Distributed delegation and orchestration (future, on merit only):** Introduced only when hands-on practice proves that simpler file-based and host-level workflows are insufficient.
 
-### Verification Boundary
+## 2. Native Windows Strategy (Future Scope)
 
-- **WSL2 Linux containers do not constitute native Windows verification.** Linux containers running under WSL2 verify Linux behavior, not Win32/MSBuild/Windows filesystem semantics.
-- Windows containers may complement targeted CI verification scenarios later, but do not replace a native Windows development environment.
+Native Windows development is part of Soveraign's long-term vision but is intentionally outside v0.1.0:
 
-## 2. Future Ecosystem Integrations
+- **Dedicated Windows Virtual Machine:** Run each Windows agent instance inside a dedicated Windows VM rather than sharing the operator's workstation.
+- **Independent OS account:** Provision a dedicated Windows user account for the agent.
+- **Deterministic PowerShell 7 / .NET provisioning:** Provision SDKs, tooling, and configuration reproducibly via PowerShell 7 scripts and WinGet/official packages.
+- **Official native Windows runtimes:** Provision official Windows builds of supported agent CLIs.
+- **Verification boundary:** WSL2 Linux containers verify Linux behavior and **do not** constitute native Windows verification (Win32, MSBuild, Windows filesystem semantics).
 
-Soveraign's simple SSH + Docker + `tmux` foundation is intentionally designed so future collaboration, review, and desktop/workspace environments — including Orca, Herdr, Rex, T3 Code, and Buzz — can integrate cleanly without becoming mandatory dependencies of Soveraign itself.
+## 3. Future Ecosystem Integrations
 
-## 3. Explicitly Out of Scope (Initial Release)
+Soveraign's lightweight SSH + Docker + `tmux` foundation allows future collaboration, review, and desktop workspace tools (for example Orca, Herdr, Rex, T3 Code, and Buzz) to integrate cleanly without becoming mandatory dependencies.
 
-To preserve pragmatism and focus, the following capabilities are intentionally excluded from the initial release and may only be introduced later when justified by demonstrated operational requirements:
+Projects such as **OpenBot**, **OpenClaw**, **Hermes Agent**, and similar efforts may serve as architectural inspiration, but must **never** become dependencies of Soveraign.
 
+## 4. Explicit Non-Goals for v0.1.0
+
+The following remain strictly outside the scope of v0.1.0 and must not be introduced without explicit approval:
+
+- Custom AI harnesses or inference gateways.
+- Authentication brokers or cross-provider orchestration layers.
 - Distributed orchestration platforms.
-- Agent-to-agent communication protocols or message buses.
-- Centralized task scheduling or cron orchestrators.
-- Custom authorization services or policy engines.
-- Identity federation or custom identity providers.
-- Shared distributed memory synchronization.
+- Centralized scheduling services.
+- Custom REST or gRPC APIs.
+- Databases and message brokers.
+- Mandatory Kubernetes infrastructure.
+- ACP, AG-UI, or A2A protocol implementations.
+- Custom memory engines or distributed memory synchronization.
+- Custom permission engines, approval proxies, or command allowlists.
 - Web dashboards or management UIs.
-- REST or gRPC APIs.
-- A custom Soveraign control-plane CLI.
-- Proprietary or wrapped agent runtimes.
 - Browser automation infrastructure (Playwright/Chromium) bundled by default.
-- Kubernetes operators or custom controllers.
 - Native Windows VM provisioning.
-- Multiple OCI image variants (slim, full, or language-specific variants).
+- Commercial platform dependencies.
+- Multiple specialized OCI image variants (slim, full, or language-specific variants).
