@@ -6,7 +6,6 @@ services:
     container_name: ${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
     hostname: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
     restart: unless-stopped
-    init: true
     stdin_open: true
     tty: true
     privileged: false
