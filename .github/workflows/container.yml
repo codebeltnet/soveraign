@@ -53,11 +53,22 @@ jobs:
         with:
           versionPrecision: patch
 
+      - name: Free unused runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/swift \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Install Skopeo for lossless OCI archive loading and transfer
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
 
       - name: Enable Buildx OCI exporter
-        run: docker buildx create --driver docker-container --use
+        run: docker buildx create --name soveraign-builder --driver docker-container --use
 
       - id: build
         name: Build once natively and export OCI archive
@@ -83,6 +94,13 @@ jobs:
           $result | Format-List
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "image-tag=$($result.ImageTag)" -Encoding utf8NoBOM
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$($result.Version)" -Encoding utf8NoBOM
+
+      - name: Reclaim Buildx container cache after OCI archive export
+        run: |
+          set -euo pipefail
+          docker buildx rm --force soveraign-builder
+          docker system prune -af --volumes
+          df -h /
 
       - name: Load exact exported OCI archive into local Docker daemon
         env:
