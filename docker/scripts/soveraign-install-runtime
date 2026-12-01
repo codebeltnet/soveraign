@@ -1,82 +1,277 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Official post-deployment installer for third-party agent runtimes whose
-# license or redistribution terms prohibit bundling in the distributable image.
-# Installs strictly into the agent's persistent home directory (~/.local) so
-# installed runtimes survive container replacement.
+# Official post-deployment installer and updater for supported AI agent runtimes.
+# Installs selected official upstream runtimes strictly into the agent's persistent
+# home directory (~/.local) so installed runtimes and configuration survive
+# container replacement without bundling vendor runtimes in the OCI image.
+
+SUPPORTED_RUNTIMES=(codex claude antigravity opencode copilot freebuff)
 
 usage() {
     cat <<'EOF'
-Usage: soveraign-install-runtime <command>
+Usage:
+  soveraign-install-runtime list
+  soveraign-install-runtime <runtime> [<runtime> ...]
+  soveraign-install-runtime update [installed|all|<runtime> ...]
+  soveraign-install-runtime all
 
-Commands:
-  list          List supported post-deployment runtimes and installation status
-  claude        Install Anthropic Claude Code via official npm package into ~/.local/npm-global
-  antigravity   Install Google Antigravity CLI (agy) via official installer into ~/.local/bin
-  all           Install all post-deployment runtimes
+Supported runtimes:
+  codex         OpenAI Codex CLI (official npm @openai/codex -> ~/.local/npm-global/bin/codex)
+  claude        Anthropic Claude Code (official native installer -> ~/.local/bin/claude)
+  antigravity   Google Antigravity CLI (official native installer -> ~/.local/bin/agy)
+  opencode      OpenCode (official npm @opencode/cli -> ~/.local/npm-global/bin/opencode)
+  copilot       GitHub Copilot CLI (official native installer -> ~/.local/bin/copilot)
+  freebuff      Freebuff (official npm freebuff -> ~/.local/npm-global/bin/freebuff)
 
 Notes:
-  - These runtimes are proprietary software governed by their respective vendor terms.
-  - Soveraign does not bundle, modify, or redistribute their binaries.
-  - Interactive authentication must be completed manually after installation.
+  - Run as the non-root 'agent' user (do not invoke with sudo).
+  - Runtimes are installed independently from official upstream channels into
+    persistent user-controlled directories under ~/.local.
+  - Re-running a runtime name or 'update' updates it from its official channel.
+  - Soveraign never bundles, modifies, proxies, or pre-authenticates runtimes.
 EOF
+}
+
+runtime_bin() {
+    case "$1" in
+        codex)       echo "codex" ;;
+        claude)      echo "claude" ;;
+        antigravity) echo "agy" ;;
+        opencode)    echo "opencode" ;;
+        copilot)     echo "copilot" ;;
+        freebuff)    echo "freebuff" ;;
+        *)           return 1 ;;
+    esac
+}
+
+runtime_channel() {
+    case "$1" in
+        codex)       echo "npm:@openai/codex" ;;
+        claude)      echo "https://claude.ai/install.sh" ;;
+        antigravity) echo "https://antigravity.google/cli/install.sh" ;;
+        opencode)    echo "npm:@opencode/cli" ;;
+        copilot)     echo "https://gh.io/copilot-install" ;;
+        freebuff)    echo "npm:freebuff" ;;
+        *)           return 1 ;;
+    esac
+}
+
+ensure_non_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        echo "ERROR: Do not run soveraign-install-runtime as root or with sudo." >&2
+        echo "Runtimes must be installed into the persistent user home (~/.local) as the 'agent' user." >&2
+        exit 1
+    fi
+}
+
+ensure_native_arch() {
+    local arch
+    arch="$(uname -m)"
+    case "${arch}" in
+        x86_64|aarch64) ;;
+        *)
+            echo "ERROR: Unsupported Linux architecture '${arch}'. Supported native architectures are x86_64 (amd64) and aarch64 (arm64)." >&2
+            exit 1
+            ;;
+    esac
+}
+
+ensure_persistent_dirs() {
+    export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-${HOME}/.local/npm-global}"
+    mkdir -p "${HOME}/.local/bin" "${NPM_CONFIG_PREFIX}/bin"
+    case ":${PATH}:" in
+        *":${HOME}/.local/bin:"*) ;;
+        *) export PATH="${HOME}/.local/bin:${PATH}" ;;
+    esac
+    case ":${PATH}:" in
+        *":${NPM_CONFIG_PREFIX}/bin:"*) ;;
+        *) export PATH="${NPM_CONFIG_PREFIX}/bin:${PATH}" ;;
+    esac
 }
 
 status_of() {
     local bin="$1"
-    if command -v "${bin}" >/dev/null 2>&1; then
-        printf 'installed (%s)' "$(command -v "${bin}")"
+    local resolved
+    if resolved="$(command -v "${bin}" 2>/dev/null)" && [[ -x "${resolved}" ]]; then
+        printf 'installed (%s)' "${resolved}"
     else
         printf 'not installed'
     fi
 }
 
+verify_installed() {
+    local runtime="$1"
+    local bin="$2"
+    local resolved
+
+    hash -r
+    if ! resolved="$(command -v "${bin}" 2>/dev/null)" || [[ ! -x "${resolved}" ]]; then
+        echo "ERROR: Installation of '${runtime}' finished, but executable '${bin}' did not resolve on PATH (${PATH})." >&2
+        exit 1
+    fi
+
+    case "${resolved}" in
+        "${HOME}"/*)
+            echo "Verified '${runtime}': ${resolved} (persistent under ${HOME})"
+            ;;
+        *)
+            echo "ERROR: Executable '${bin}' resolved to non-persistent path '${resolved}' instead of under '${HOME}'." >&2
+            exit 1
+            ;;
+    esac
+}
+
+install_npm_runtime() {
+    local runtime="$1"
+    local pkg="$2"
+    local bin="$3"
+
+    echo "Installing/updating ${runtime} from official npm package (${pkg}) into ${NPM_CONFIG_PREFIX}..."
+    if ! npm install -g --no-audit --no-fund "${pkg}@latest"; then
+        echo "ERROR: Failed to install/update '${runtime}' via npm package '${pkg}'." >&2
+        exit 1
+    fi
+    verify_installed "${runtime}" "${bin}"
+}
+
+install_codex() {
+    install_npm_runtime "codex" "@openai/codex" "codex"
+    echo "Run 'codex' to authenticate using an authorized OpenAI account or API key."
+}
+
 install_claude() {
-    echo "Installing Anthropic Claude Code from official npm registry into ${NPM_CONFIG_PREFIX:-$HOME/.local/npm-global}..."
-    mkdir -p "${NPM_CONFIG_PREFIX:-$HOME/.local/npm-global}/bin"
-    npm install -g --no-audit --no-fund @anthropic-ai/claude-code
-    echo "Installed Claude Code: $(command -v claude)"
-    echo "Run 'claude' interactively to authenticate with your own Anthropic account or API key."
+    echo "Installing/updating Anthropic Claude Code via official native installer into ${HOME}/.local/bin..."
+    if ! curl -fsSL https://claude.ai/install.sh | bash; then
+        echo "ERROR: Official Anthropic Claude Code installer (https://claude.ai/install.sh) failed." >&2
+        exit 1
+    fi
+    verify_installed "claude" "claude"
+    echo "Run 'claude' to authenticate using an authorized Anthropic account or API key."
 }
 
 install_antigravity() {
-    echo "Installing Google Antigravity CLI (agy) from official Google installer..."
-    mkdir -p "${HOME}/.local/bin"
-    curl -fsSL https://antigravity.google/cli/install.sh | bash
-    if command -v agy >/dev/null 2>&1; then
-        echo "Installed Google Antigravity CLI: $(command -v agy)"
-    else
-        echo "Google Antigravity CLI installer completed. Verify ~/.local/bin is on PATH and run 'agy' to authenticate."
+    echo "Installing/updating Google Antigravity CLI (agy) via official native installer into ${HOME}/.local/bin..."
+    if ! curl -fsSL https://antigravity.google/cli/install.sh | bash; then
+        echo "ERROR: Official Google Antigravity CLI installer (https://antigravity.google/cli/install.sh) failed." >&2
+        exit 1
     fi
+    verify_installed "antigravity" "agy"
+    echo "Run 'agy' to authenticate using an authorized Google account."
+}
+
+install_opencode() {
+    install_npm_runtime "opencode" "@opencode/cli" "opencode"
+    echo "Run 'opencode' to configure an authorized provider."
+}
+
+install_copilot() {
+    echo "Installing/updating GitHub Copilot CLI via official native installer into ${HOME}/.local/bin..."
+    if ! curl -fsSL https://gh.io/copilot-install | PREFIX="${HOME}/.local" bash; then
+        echo "ERROR: Official GitHub Copilot CLI installer (https://gh.io/copilot-install) failed." >&2
+        exit 1
+    fi
+    verify_installed "copilot" "copilot"
+    echo "Run 'copilot' to authenticate using an authorized GitHub Copilot entitlement."
+}
+
+install_freebuff() {
+    install_npm_runtime "freebuff" "freebuff" "freebuff"
+    echo "Run 'freebuff' interactively to complete first-run native binary verification and sign-in."
+}
+
+install_one() {
+    local target="$1"
+    case "${target}" in
+        codex)       install_codex ;;
+        claude)      install_claude ;;
+        antigravity) install_antigravity ;;
+        opencode)    install_opencode ;;
+        copilot)     install_copilot ;;
+        freebuff)    install_freebuff ;;
+        *)
+            echo "ERROR: Unknown runtime '${target}'." >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
 }
 
 list_runtimes() {
-    printf '%-14s %-12s %s\n' "RUNTIME" "COMMAND" "STATUS"
-    printf '%-14s %-12s %s\n' "claude" "claude" "$(status_of claude)"
-    printf '%-14s %-12s %s\n' "antigravity" "agy" "$(status_of agy)"
+    printf '%-14s %-10s %-40s %s\n' "RUNTIME" "COMMAND" "OFFICIAL CHANNEL" "STATUS"
+    local rt bin channel
+    for rt in "${SUPPORTED_RUNTIMES[@]}"; do
+        bin="$(runtime_bin "${rt}")"
+        channel="$(runtime_channel "${rt}")"
+        printf '%-14s %-10s %-40s %s\n' "${rt}" "${bin}" "${channel}" "$(status_of "${bin}")"
+    done
 }
 
-case "${1:-}" in
+update_runtimes() {
+    shift # consume 'update'
+    ensure_non_root
+    ensure_native_arch
+    ensure_persistent_dirs
+
+    if [[ $# -eq 0 || "${1}" == "installed" ]]; then
+        local updated=0
+        local rt bin
+        for rt in "${SUPPORTED_RUNTIMES[@]}"; do
+            bin="$(runtime_bin "${rt}")"
+            if command -v "${bin}" >/dev/null 2>&1; then
+                install_one "${rt}"
+                updated=$((updated + 1))
+            fi
+        done
+        if [[ "${updated}" -eq 0 ]]; then
+            echo "No supported agent runtimes are currently installed. Specify a runtime name (e.g., 'soveraign-install-runtime codex') to install one."
+        fi
+        return 0
+    fi
+
+    if [[ "${1}" == "all" ]]; then
+        local rt
+        for rt in "${SUPPORTED_RUNTIMES[@]}"; do
+            install_one "${rt}"
+        done
+        return 0
+    fi
+
+    local target
+    for target in "$@"; do
+        install_one "${target}"
+    done
+}
+
+if [[ $# -eq 0 ]]; then
+    usage
+    exit 0
+fi
+
+case "${1}" in
+    -h|--help|help)
+        usage
+        ;;
     list)
         list_runtimes
         ;;
-    claude)
-        install_claude
-        ;;
-    antigravity)
-        install_antigravity
+    update)
+        update_runtimes "$@"
         ;;
     all)
-        install_claude
-        install_antigravity
-        ;;
-    -h|--help|"")
-        usage
+        ensure_non_root
+        ensure_native_arch
+        ensure_persistent_dirs
+        for rt in "${SUPPORTED_RUNTIMES[@]}"; do
+            install_one "${rt}"
+        done
         ;;
     *)
-        echo "Unknown runtime command: $1" >&2
-        usage >&2
-        exit 2
+        ensure_non_root
+        ensure_native_arch
+        ensure_persistent_dirs
+        for target in "$@"; do
+            install_one "${target}"
+        done
         ;;
 esac
