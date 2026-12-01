@@ -137,7 +137,51 @@ Describe 'Post-deployment official runtime installer contract' {
         $smokeScript = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'scripts/Test-SoveraignContainer.ps1') -Raw
         $smokeScript | Should -Match "@\('codex', 'claude', 'antigravity', 'opencode', 'copilot', 'freebuff'\)"
         $smokeScript | Should -Match 'Test-RuntimeExecutable'
+        $smokeScript | Should -Match 'Test-RuntimeAttribution'
         $smokeScript | Should -Match "-Phase 'post-replacement'"
+    }
+}
+
+Describe 'Identity-first attribution principle and provisioning contract' {
+    BeforeAll {
+        $script:AgentsMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'AGENTS.md') -Raw
+        $script:ReadmeMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw
+        $script:ArchMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/architecture.md') -Raw
+        $script:RuntimesMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/runtimes.md') -Raw
+        $script:Installer = Get-Content -LiteralPath $script:RuntimeInstallerPath -Raw
+    }
+
+    It 'consolidates the fifth foundational principle into AGENTS.md, README.md, and docs/architecture.md' {
+        foreach ($doc in @($script:AgentsMd, $script:ReadmeMd, $script:ArchMd)) {
+            $doc | Should -Match 'Attribute the identity, not the intelligence\.'
+            $doc | Should -Not -Match '(?i)\bfour foundational principles\b'
+        }
+        $script:AgentsMd | Should -Match 'five foundational principles'
+        $script:ArchMd | Should -Match 'Five foundational principles'
+        $script:ArchMd | Should -Match '### ADR-007:'
+    }
+
+    It 'documents runtime attribution configuration, limitations, and separation from Codebelt Agentic in docs/runtimes.md' {
+        $script:RuntimesMd | Should -Match 'Identity-First Attribution Configuration'
+        $script:RuntimesMd | Should -Match 'Codebelt Agentic'
+        $script:RuntimesMd | Should -Match 'validate-commit-trailers\.ps1'
+        $script:RuntimesMd | Should -Match 'git-remote-release'
+        $script:RuntimesMd | Should -Match 'commit_attribution_enabled'
+        $script:RuntimesMd | Should -Match 'core\.hooksPath'
+    }
+
+    It 'integrates safe, idempotent attribution provisioning for all six runtimes without global Git hooks' {
+        foreach ($rt in @('codex', 'claude', 'antigravity', 'opencode', 'copilot', 'freebuff')) {
+            $script:Installer | Should -Match "configure_runtime_attribution `"$rt`""
+        }
+        $script:Installer | Should -Match 'ATTRIBUTION_BLOCK_START="<!-- soveraign:identity-first-attribution:start -->"'
+        $script:Installer | Should -Match 'ATTRIBUTION_BLOCK_END="<!-- soveraign:identity-first-attribution:end -->"'
+        $script:Installer | Should -Match 'sessionUrl: false'
+        $script:Installer | Should -Match 'includeCoAuthoredBy: false'
+        $script:Installer | Should -Match 'trigger: always_on'
+        $script:Installer | Should -Match 'soveraign-attribution\.md'
+        $script:Installer | Should -Not -Match 'core\.hooksPath'
+        $script:Installer | Should -Not -Match 'aicia'
     }
 }
 

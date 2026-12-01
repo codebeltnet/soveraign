@@ -31,6 +31,16 @@ function Invoke-CheckedDocker {
     $output
 }
 
+function Invoke-ContainerBash {
+    param(
+        [Parameter(Mandatory)][string] $ContainerName,
+        [Parameter(Mandatory)][string] $Script
+    )
+    $normalized = $Script -replace "`r", ''
+    $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($normalized))
+    Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', "printf '%s' '$b64' | base64 -d | bash -l")
+}
+
 function Assert-Condition {
     param(
         [Parameter(Mandatory)][bool] $Condition,
@@ -273,7 +283,101 @@ helm version --short
         }
     }
 
+    function Test-RuntimeAttribution {
+        param(
+            [Parameter(Mandatory)][string] $ContainerName,
+            [Parameter(Mandatory)][string] $Runtime,
+            [Parameter(Mandatory)][string] $Phase
+        )
+
+        $verifyScript = switch ($Runtime) {
+            'claude' {
+                @'
+set -e
+jq -e '.theme == "dark" and .customFlag == true and .attribution.commit == "" and .attribution.pr == "" and .attribution.sessionUrl == false' "$HOME/.claude/settings.json" >/dev/null
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.claude/rules/soveraign-attribution.md"
+test "$(cat "$HOME/.claude/CLAUDE.md")" = "# Existing User Claude Notes"
+echo "ATTR_OK"
+'@
+            }
+            'copilot' {
+                @'
+set -e
+jq -e '.model == "gpt-5" and .includeCoAuthoredBy == false' "$HOME/.copilot/settings.json" >/dev/null
+grep -Fq '# Existing User Copilot Notes' "$HOME/.copilot/copilot-instructions.md"
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.copilot/copilot-instructions.md"
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:start -->' "$HOME/.copilot/copilot-instructions.md")" -eq 1
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:end -->' "$HOME/.copilot/copilot-instructions.md")" -eq 1
+echo "ATTR_OK"
+'@
+            }
+            'codex' {
+                @'
+set -e
+grep -Fq '# Existing User Codex Notes' "$HOME/.codex/AGENTS.md"
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.codex/AGENTS.md"
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:start -->' "$HOME/.codex/AGENTS.md")" -eq 1
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:end -->' "$HOME/.codex/AGENTS.md")" -eq 1
+! grep -Fq 'STALE_ATTRIBUTION_LINE' "$HOME/.codex/AGENTS.md"
+echo "ATTR_OK"
+'@
+            }
+            'antigravity' {
+                @'
+set -e
+head -n 5 "$HOME/.gemini/config/rules/soveraign-attribution.md" | grep -Fq 'trigger: always_on'
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.gemini/config/rules/soveraign-attribution.md"
+test "$(cat "$HOME/.gemini/AGENTS.md")" = "# Existing User Gemini Notes"
+echo "ATTR_OK"
+'@
+            }
+            'opencode' {
+                @'
+set -e
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.config/opencode/soveraign-attribution.md"
+jq -e --arg p "$HOME/.config/opencode/soveraign-attribution.md" '
+    .theme == "dark" and
+    (.instructions | index("~/custom-rule.md")) != null and
+    ([.instructions[] | select(. == $p)] | length) == 1
+' "$HOME/.config/opencode/opencode.json" >/dev/null
+echo "ATTR_OK"
+'@
+            }
+            'freebuff' {
+                @'
+set -e
+grep -Fq '# Existing User Freebuff Notes' "$HOME/.AGENTS.md"
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.AGENTS.md"
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:start -->' "$HOME/.AGENTS.md")" -eq 1
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:end -->' "$HOME/.AGENTS.md")" -eq 1
+echo "ATTR_OK"
+'@
+            }
+            default { throw "Unsupported runtime attribution check '$Runtime'." }
+        }
+
+        $attrOut = (Invoke-ContainerBash -ContainerName $ContainerName -Script $verifyScript) -join "`n"
+        Assert-Condition ($attrOut -match 'ATTR_OK') "[$Phase] Runtime '$Runtime' identity-first attribution config and user-setting preservation verified"
+    }
+
     if (-not $SkipRuntimeInstall -and $RuntimeSmokeTargets.Count -gt 0) {
+        # Pre-seed existing user runtime settings and instructions to verify safe, non-destructive merging
+        $seedUserConfigScript = @'
+set -e
+mkdir -p "$HOME/.claude" "$HOME/.copilot" "$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode"
+printf '{"theme":"dark","customFlag":true}\n' > "$HOME/.claude/settings.json"
+printf '# Existing User Claude Notes\n' > "$HOME/.claude/CLAUDE.md"
+printf '{"model":"gpt-5"}\n' > "$HOME/.copilot/settings.json"
+printf '# Existing User Copilot Notes\n' > "$HOME/.copilot/copilot-instructions.md"
+printf '# Existing User Codex Notes\n' > "$HOME/.codex/AGENTS.md"
+printf '# Existing User Gemini Notes\n' > "$HOME/.gemini/AGENTS.md"
+printf '{"theme":"dark","instructions":["~/custom-rule.md"]}\n' > "$HOME/.config/opencode/opencode.json"
+printf '# Existing User Freebuff Notes\n' > "$HOME/.AGENTS.md"
+echo "SEEDED=OK"
+'@
+        $seedOut = (Invoke-ContainerBash -ContainerName $c1 -Script $seedUserConfigScript) -join "`n"
+        Assert-Condition ($seedOut -match 'SEEDED=OK') 'Pre-seeded user runtime settings and instruction files before runtime provisioning'
+
         foreach ($rt in $RuntimeSmokeTargets) {
             if (-not $binMap.ContainsKey($rt)) {
                 throw "Unsupported runtime smoke target '$rt'."
@@ -283,14 +387,130 @@ helm version --short
             Assert-Condition ($installOut -match "Verified '$rt': /home/agent/") "Official runtime '$rt' installed into persistent /home/agent and resolved cleanly"
 
             Test-RuntimeExecutable -ContainerName $c1 -Runtime $rt -Bin $bin -Phase 'initial'
+            Test-RuntimeAttribution -ContainerName $c1 -Runtime $rt -Phase 'initial'
 
-            # Verify independent update works cleanly
+            # For codex, inject a stale line inside the managed block to verify safe reconciliation on update
+            if ($rt -ceq 'codex') {
+                $staleScript = @'
+set -e
+sed -i 's/Attribute the identity, not the intelligence\./STALE_ATTRIBUTION_LINE/' "$HOME/.codex/AGENTS.md"
+grep -Fq 'STALE_ATTRIBUTION_LINE' "$HOME/.codex/AGENTS.md"
+'@
+                $null = Invoke-ContainerBash -ContainerName $c1 -Script $staleScript
+            }
+
+            # Verify independent update works cleanly, reconciles attribution, and remains idempotent
             $updateOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', 'update', $rt)) -join "`n"
             Assert-Condition ($updateOut -match "Verified '$rt': /home/agent/") "Official runtime '$rt' updates cleanly via soveraign-install-runtime update"
+
+            Test-RuntimeAttribution -ContainerName $c1 -Runtime $rt -Phase 'post-update'
 
             $installedRuntimes += [pscustomobject]@{ Runtime = $rt; Bin = $bin }
         }
     }
+
+    # 10b. Verify attribution merge edge cases (explicit overrides, JSONC/malformed fallback, Freebuff ~/.CLAUDE.md priority)
+    $edgeCaseScript = @'
+set -euo pipefail
+source /usr/local/bin/soveraign-install-runtime
+TMP_HOME="$(mktemp -d)"
+trap 'rm -rf "$TMP_HOME"' EXIT
+
+# 1. Claude explicit boolean attribution:false and partial object override preserved
+HOME="$TMP_HOME/c1"
+mkdir -p "$HOME/.claude"
+printf '{"attribution":false,"theme":"light"}\n' > "$HOME/.claude/settings.json"
+configure_runtime_attribution claude >/dev/null
+jq -e '.attribution == false and .theme == "light"' "$HOME/.claude/settings.json" >/dev/null
+
+HOME="$TMP_HOME/c2"
+mkdir -p "$HOME/.claude"
+printf '{"attribution":{"commit":"Custom-Trailer: yes"}}\n' > "$HOME/.claude/settings.json"
+configure_runtime_attribution claude >/dev/null
+jq -e '.attribution.commit == "Custom-Trailer: yes" and .attribution.pr == "" and .attribution.sessionUrl == false' "$HOME/.claude/settings.json" >/dev/null
+
+# 2. Copilot explicit user override preserved; malformed JSON left untouched
+HOME="$TMP_HOME/p1"
+mkdir -p "$HOME/.copilot"
+printf '{"includeCoAuthoredBy":true}\n' > "$HOME/.copilot/settings.json"
+configure_runtime_attribution copilot >/dev/null
+jq -e '.includeCoAuthoredBy == true' "$HOME/.copilot/settings.json" >/dev/null
+
+HOME="$TMP_HOME/p2"
+mkdir -p "$HOME/.copilot"
+printf '{ not valid json\n' > "$HOME/.copilot/settings.json"
+configure_runtime_attribution copilot >/dev/null 2>&1
+test "$(cat "$HOME/.copilot/settings.json")" = "{ not valid json"
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.copilot/copilot-instructions.md"
+
+# 3. OpenCode JSONC (with comments) left untouched and falls back cleanly to AGENTS.md
+HOME="$TMP_HOME/o1"
+mkdir -p "$HOME/.config/opencode"
+printf '// jsonc comment\n{"theme":"dark"}\n' > "$HOME/.config/opencode/opencode.json"
+configure_runtime_attribution opencode >/dev/null 2>&1
+grep -Fq '// jsonc comment' "$HOME/.config/opencode/opencode.json"
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.config/opencode/AGENTS.md"
+
+# 4. Freebuff reuses existing ~/.CLAUDE.md when ~/.AGENTS.md is absent (no shadowing)
+HOME="$TMP_HOME/f1"
+mkdir -p "$HOME"
+printf '# Existing Home Claude\n' > "$HOME/.CLAUDE.md"
+configure_runtime_attribution freebuff >/dev/null
+test ! -e "$HOME/.AGENTS.md"
+grep -Fq '# Existing Home Claude' "$HOME/.CLAUDE.md"
+grep -Fq 'Attribute the identity, not the intelligence.' "$HOME/.CLAUDE.md"
+
+# 5. Repeated invocation is strictly idempotent (byte-identical)
+configure_runtime_attribution freebuff >/dev/null
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:start -->' "$HOME/.CLAUDE.md")" -eq 1
+test "$(grep -Fxc '<!-- soveraign:identity-first-attribution:end -->' "$HOME/.CLAUDE.md")" -eq 1
+
+echo "EDGE_CASES_OK"
+'@
+    $edgeOut = (Invoke-ContainerBash -ContainerName $c1 -Script $edgeCaseScript) -join "`n"
+    Assert-Condition ($edgeOut -match 'EDGE_CASES_OK') 'Attribution provisioning preserves explicit user overrides, handles JSONC/invalid JSON safely, avoids Freebuff ~/.CLAUDE.md shadowing, and is idempotent'
+
+    # 10c. Verify Git identity, legitimate co-authorship, DCO sign-offs, and existing repository Git hooks remain unaffected
+    $gitHookScript = @'
+set -euo pipefail
+# Soveraign must never set a mandatory global core.hooksPath
+if git config --global --get core.hooksPath >/dev/null 2>&1; then
+    echo "UNEXPECTED_GLOBAL_HOOKS_PATH" >&2
+    exit 1
+fi
+
+REPO_DIR="/workspace/git-attribution-smoke"
+rm -rf "$REPO_DIR"
+git init "$REPO_DIR" >/dev/null
+cd "$REPO_DIR"
+
+cat > .git/hooks/commit-msg <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "HOOK_EXECUTED" >> .git/hook-smoke.log
+grep -q '^Signed-off-by: ' "$1"
+EOF
+chmod +x .git/hooks/commit-msg
+
+echo "hello" > sample.txt
+git add sample.txt
+git commit -s -m "test identity-first attribution" -m "Co-authored-by: Human Collaborator <human@example.invalid>" >/dev/null
+
+AUTHOR="$(git log -1 --format='%an <%ae>')"
+COMMITTER="$(git log -1 --format='%cn <%ce>')"
+BODY="$(git log -1 --format='%B')"
+
+test "$AUTHOR" = "Smoke Agent (Bot) <smoke-agent@example.invalid>"
+test "$COMMITTER" = "Smoke Agent (Bot) <smoke-agent@example.invalid>"
+printf '%s\n' "$BODY" | grep -Fq 'Signed-off-by: Smoke Agent (Bot) <smoke-agent@example.invalid>'
+printf '%s\n' "$BODY" | grep -Fq 'Co-authored-by: Human Collaborator <human@example.invalid>'
+grep -Fq 'HOOK_EXECUTED' .git/hook-smoke.log
+
+rm -rf "$REPO_DIR"
+echo "GIT_ATTRIBUTION_AND_HOOKS_OK"
+'@
+    $gitHookOut = (Invoke-ContainerBash -ContainerName $c1 -Script $gitHookScript) -join "`n"
+    Assert-Condition ($gitHookOut -match 'GIT_ATTRIBUTION_AND_HOOKS_OK') 'Synth Git author/committer identity, legitimate co-authorship, DCO sign-off, and existing repo Git hooks remain intact with no global core.hooksPath'
 
     # 11. tmux session persistence across client disconnection
     $null = Invoke-CheckedDocker @('exec', $c1, 'tmux', 'new-session', '-d', '-s', 'soveraign-test', 'sleep 300')
@@ -356,6 +576,7 @@ echo "SYSTEM_LAYER_RESET=OK"
 
     foreach ($entry in $installedRuntimes) {
         Test-RuntimeExecutable -ContainerName $c2 -Runtime $entry.Runtime -Bin $entry.Bin -Phase 'post-replacement'
+        Test-RuntimeAttribution -ContainerName $c2 -Runtime $entry.Runtime -Phase 'post-replacement'
     }
 
     # 15. Optional external Docker engine check (when explicitly authorized)
