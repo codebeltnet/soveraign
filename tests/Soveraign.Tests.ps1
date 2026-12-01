@@ -7,7 +7,9 @@ BeforeAll {
     $script:DockerfilePath = Join-Path $script:RepoRoot 'docker/Dockerfile'
     $script:ComposePath = Join-Path $script:RepoRoot 'docker/compose.yaml'
     $script:EntrypointPath = Join-Path $script:RepoRoot 'docker/entrypoint.sh'
+    $script:RuntimeInstallerPath = Join-Path $script:RepoRoot 'docker/scripts/soveraign-install-runtime'
     $script:ToolManifestPath = Join-Path $script:RepoRoot '.config/dotnet-tools.json'
+    $script:WorkflowsDir = Join-Path $script:RepoRoot '.github/workflows'
 }
 
 Describe 'MinVer standalone versioning' {
@@ -59,7 +61,7 @@ Describe 'OCI image tag plan policy' {
     }
 }
 
-Describe 'Dockerfile architecture, security, and licensing invariants' {
+Describe 'Dockerfile architecture, autonomy, and runtime separation invariants' {
     BeforeAll {
         $script:Dockerfile = Get-Content -LiteralPath $script:DockerfilePath -Raw
     }
@@ -71,14 +73,24 @@ Describe 'Dockerfile architecture, security, and licensing invariants' {
         $script:Dockerfile | Should -Match 'ARG DOTNET_STS_CHANNEL=11\.0'
     }
 
-    It 'runs as dedicated non-root user with tini entrypoint' {
+    It 'runs as dedicated non-root agent user with passwordless in-container sudo and tini entrypoint' {
+        $script:Dockerfile | Should -Match '(?m)^\s+sudo\s*\\$'
+        $script:Dockerfile | Should -Match 'NOPASSWD:ALL'
+        $script:Dockerfile | Should -Match 'visudo -cf'
         $script:Dockerfile | Should -Match 'USER \$\{AGENT_UID\}:\$\{AGENT_GID\}'
         $script:Dockerfile | Should -Match 'ENTRYPOINT \["/usr/bin/tini", "--", "/usr/local/bin/soveraign-entrypoint"\]'
     }
 
-    It 'does not install proprietary redistribution-restricted runtimes into the image' {
+    It 'keeps all AI agent runtimes out of the distributable base image' {
+        $script:Dockerfile | Should -Not -Match '@openai/codex'
+        $script:Dockerfile | Should -Not -Match 'opencode-ai'
+        $script:Dockerfile | Should -Not -Match '@opencode/cli'
+        $script:Dockerfile | Should -Not -Match '@github/copilot'
+        $script:Dockerfile | Should -Not -Match 'freebuff'
         $script:Dockerfile | Should -Not -Match '@anthropic-ai/claude-code'
+        $script:Dockerfile | Should -Not -Match 'claude\.ai/install\.sh'
         $script:Dockerfile | Should -Not -Match 'antigravity\.google'
+        $script:Dockerfile | Should -Not -Match 'gh\.io/copilot-install'
     }
 
     It 'does not install a Docker daemon inside the image' {
@@ -86,21 +98,51 @@ Describe 'Dockerfile architecture, security, and licensing invariants' {
         $script:Dockerfile | Should -Not -Match '(?m)^\s+docker-ce\s*\\?$'
     }
 
-    It 'uses Unix LF line endings in entrypoint script' {
-        $bytes = [System.IO.File]::ReadAllBytes($script:EntrypointPath)
-        ($bytes -contains 13) | Should -BeFalse
+    It 'uses Unix LF line endings in entrypoint and runtime installer scripts' {
+        $entrypointBytes = [System.IO.File]::ReadAllBytes($script:EntrypointPath)
+        ($entrypointBytes -contains 13) | Should -BeFalse
+
+        $installerBytes = [System.IO.File]::ReadAllBytes($script:RuntimeInstallerPath)
+        ($installerBytes -contains 13) | Should -BeFalse
     }
 }
 
-Describe 'Docker Compose least-privilege and persistence defaults' {
+Describe 'Post-deployment official runtime installer contract' {
+    BeforeAll {
+        $script:Installer = Get-Content -LiteralPath $script:RuntimeInstallerPath -Raw
+    }
+
+    It 'supports all six official runtimes plus list and update commands' {
+        $script:Installer | Should -Match 'SUPPORTED_RUNTIMES=\(codex claude antigravity opencode copilot freebuff\)'
+        $script:Installer | Should -Match '(?m)^\s+list\)'
+        $script:Installer | Should -Match '(?m)^\s+update\)'
+    }
+
+    It 'uses verified official upstream channels and persistent user directories' {
+        $script:Installer | Should -Match '@openai/codex'
+        $script:Installer | Should -Match 'https://claude\.ai/install\.sh'
+        $script:Installer | Should -Match 'https://antigravity\.google/cli/install\.sh'
+        $script:Installer | Should -Match '@opencode/cli'
+        $script:Installer | Should -Match 'https://gh\.io/copilot-install'
+        $script:Installer | Should -Match 'install_npm_runtime "freebuff" "freebuff" "freebuff"'
+    }
+
+    It 'enforces non-root execution, native architecture checks, and binary resolution verification' {
+        $script:Installer | Should -Match 'id -u'
+        $script:Installer | Should -Match 'x86_64\|aarch64'
+        $script:Installer | Should -Match 'verify_installed'
+    }
+}
+
+Describe 'Docker Compose autonomy, host isolation, and instance-scoped persistence defaults' {
     BeforeAll {
         $script:Compose = Get-Content -LiteralPath $script:ComposePath -Raw
     }
 
-    It 'enforces non-privileged execution, no-new-privileges, and cap_drop ALL' {
+    It 'preserves privileged false without blocking legitimate in-container sudo' {
         $script:Compose | Should -Match 'privileged:\s*false'
-        $script:Compose | Should -Match 'no-new-privileges:true'
-        $script:Compose | Should -Match 'cap_drop:\s*\r?\n\s*-\s*ALL'
+        $script:Compose | Should -Not -Match 'no-new-privileges:true'
+        $script:Compose | Should -Not -Match 'cap_drop:\s*\r?\n\s*-\s*ALL'
     }
 
     It 'does not mount host rootful Docker socket or expose public ports by default' {
@@ -108,11 +150,44 @@ Describe 'Docker Compose least-privilege and persistence defaults' {
         $script:Compose | Should -Not -Match '(?m)^\s+ports:'
     }
 
+    It 'scopes Compose project name and volumes per instance rather than a fixed project name' {
+        $script:Compose | Should -Not -Match '(?m)^name:\s*soveraign\s*$'
+        $script:Compose | Should -Match '(?m)^name:\s*\$\{COMPOSE_PROJECT_NAME:-\$\{SOVERAIGN_INSTANCE_NAME:-soveraign-agent\}\}'
+    }
+
     It 'defines persistent volumes, init, and explicit restart policy without :latest' {
         $script:Compose | Should -Match 'restart:\s*unless-stopped'
         $script:Compose | Should -Match 'init:\s*true'
         $script:Compose | Should -Match 'soveraign_home:/home/agent'
         $script:Compose | Should -Match 'soveraign_workspace:/workspace'
+        $script:Compose | Should -Match 'soveraign_cache:/home/agent/\.cache'
         $script:Compose | Should -Not -Match ':latest'
+    }
+}
+
+Describe 'GitHub Actions workflow policy invariants' {
+    It 'uses fixed runner labels, release tags for Codebelt actions, and full commit SHAs for third-party actions' {
+        $workflowFiles = Get-ChildItem -LiteralPath $script:WorkflowsDir -Filter '*.yml'
+        $workflowFiles.Count | Should -BeGreaterThan 0
+
+        foreach ($file in $workflowFiles) {
+            $content = Get-Content -LiteralPath $file.FullName -Raw
+            $content | Should -Not -Match 'ubuntu-latest'
+            $content | Should -Not -Match 'windows-latest'
+
+            $usesMatches = [regex]::Matches($content, '(?m)^\s*uses:\s*([^\s#]+)')
+            foreach ($match in $usesMatches) {
+                $actionRef = $match.Groups[1].Value
+                if ($actionRef.StartsWith('./')) {
+                    continue
+                }
+                if ($actionRef.StartsWith('codebeltnet/')) {
+                    $actionRef | Should -Match '^codebeltnet/[^@]+@v\d+(\.\d+)*$'
+                }
+                else {
+                    $actionRef | Should -Match '^[^@]+@[0-9a-f]{40}$'
+                }
+            }
+        }
     }
 }

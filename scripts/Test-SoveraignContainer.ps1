@@ -5,6 +5,8 @@ param(
     [string] $ImageTag,
     [ValidateSet('amd64', 'arm64')]
     [string] $ExpectedArch,
+    [string[]] $RuntimeSmokeTargets = @('copilot', 'codex'),
+    [switch] $SkipRuntimeInstall,
     [string] $ExternalDockerHost
 )
 
@@ -13,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $fixtureDir = Join-Path $repoRoot 'tests/fixtures/dotnet-smoke'
+$composeFile = Join-Path $repoRoot 'docker/compose.yaml'
 $runId = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $homeVol = "soveraign-smoke-home-$runId"
 $workVol = "soveraign-smoke-work-$runId"
@@ -56,14 +59,54 @@ try {
     Assert-Condition ($ubuntuLabel -ceq '26.04') "OCI label net.codebelt.soveraign.ubuntu.version is '26.04' (got '$ubuntuLabel')"
     Assert-Condition ($dotnetLabel -ceq '10.0,11.0') "OCI label net.codebelt.soveraign.dotnet.channels is '10.0,11.0' (got '$dotnetLabel')"
 
-    # 2. Clean image hygiene check (no embedded credentials or personal data)
-    $hygieneOut = Invoke-CheckedDocker @(
-        'run', '--rm', $ImageTag, 'bash', '-lc',
-        'set -e; test ! -e "$HOME/.ssh/id_rsa"; test ! -e "$HOME/.ssh/id_ed25519"; test ! -e "$HOME/.netrc"; test ! -e "$HOME/.npmrc"; test ! -e "$HOME/.config/gh/hosts.yml"; test ! -e "$HOME/.codex/auth.json"; echo CLEAN'
-    )
-    Assert-Condition (($hygieneOut -join "`n") -match 'CLEAN') 'Fresh image contains no embedded credentials or personal auth state'
+    # 2. Clean image hygiene check (no embedded credentials and no pre-bundled vendor agent runtimes)
+    $hygieneScript = @'
+set -e
+test ! -e "$HOME/.ssh/id_rsa"
+test ! -e "$HOME/.ssh/id_ed25519"
+test ! -e "$HOME/.netrc"
+test ! -e "$HOME/.npmrc"
+test ! -e "$HOME/.config/gh/hosts.yml"
+test ! -e "$HOME/.codex/auth.json"
+for bin in codex claude agy opencode copilot freebuff; do
+    if command -v "$bin" >/dev/null 2>&1; then
+        echo "UNEXPECTED_PREINSTALLED_RUNTIME=$bin" >&2
+        exit 1
+    fi
+done
+echo CLEAN
+'@ -replace "`r", ''
+    $hygieneOut = Invoke-CheckedDocker @('run', '--rm', $ImageTag, 'bash', '-lc', $hygieneScript)
+    Assert-Condition (($hygieneOut -join "`n") -match 'CLEAN') 'Fresh image contains no embedded credentials and no pre-bundled vendor agent runtimes'
 
-    # 3. Create persistent volumes and launch container 1 with runtime identity config
+    # 3. Verify independent Docker Compose instance scoping (even with the same logical agent identity)
+    $prevInst = $env:SOVERAIGN_INSTANCE_NAME
+    $prevProj = $env:COMPOSE_PROJECT_NAME
+    $prevAgent = $env:SOVERAIGN_AGENT_NAME
+    try {
+        Remove-Item Env:COMPOSE_PROJECT_NAME -ErrorAction SilentlyContinue
+        $env:SOVERAIGN_AGENT_NAME = 'shared-logical-agent'
+
+        $env:SOVERAIGN_INSTANCE_NAME = "smoke-inst-a-$runId"
+        $cfgA = (Invoke-CheckedDocker @('compose', '-f', $composeFile, 'config')) -join "`n"
+
+        $env:SOVERAIGN_INSTANCE_NAME = "smoke-inst-b-$runId"
+        $cfgB = (Invoke-CheckedDocker @('compose', '-f', $composeFile, 'config')) -join "`n"
+
+        Assert-Condition (
+            $cfgA -match "(?m)^name:\s*smoke-inst-a-$runId\b" -and
+            $cfgA -match "smoke-inst-a-${runId}_soveraign_home" -and
+            $cfgB -match "(?m)^name:\s*smoke-inst-b-$runId\b" -and
+            $cfgB -match "smoke-inst-b-${runId}_soveraign_home"
+        ) 'Independently configured Compose instances resolve to independently scoped projects and persistent volumes'
+    }
+    finally {
+        if ($null -eq $prevInst) { Remove-Item Env:SOVERAIGN_INSTANCE_NAME -ErrorAction SilentlyContinue } else { $env:SOVERAIGN_INSTANCE_NAME = $prevInst }
+        if ($null -eq $prevProj) { Remove-Item Env:COMPOSE_PROJECT_NAME -ErrorAction SilentlyContinue } else { $env:COMPOSE_PROJECT_NAME = $prevProj }
+        if ($null -eq $prevAgent) { Remove-Item Env:SOVERAIGN_AGENT_NAME -ErrorAction SilentlyContinue } else { $env:SOVERAIGN_AGENT_NAME = $prevAgent }
+    }
+
+    # 4. Create persistent volumes and launch container 1 (non-privileged with default Docker confinement)
     $null = Invoke-CheckedDocker @('volume', 'create', $homeVol)
     $null = Invoke-CheckedDocker @('volume', 'create', $workVol)
 
@@ -71,8 +114,6 @@ try {
         'run', '-d',
         '--name', $c1,
         '--hostname', 'soveraign-smoke',
-        '--security-opt', 'no-new-privileges:true',
-        '--cap-drop', 'ALL',
         '-e', 'SOVERAIGN_AGENT_NAME=smoke-agent',
         '-e', 'SOVERAIGN_AGENT_DISPLAY_NAME=Smoke Test Agent',
         '-e', 'SOVERAIGN_INSTANCE_NAME=smoke-01',
@@ -83,24 +124,47 @@ try {
         $ImageTag
     )
 
-    # Wait briefly for entrypoint initialization
     Start-Sleep -Seconds 2
 
-    # 4. Non-root runtime, PID 1 tini, UTF-8 locale, architecture
+    # 5. Non-root runtime, PID 1 tini, UTF-8 locale, architecture, and host isolation
+    $isPrivileged = (Invoke-CheckedDocker @('inspect', '--format', '{{.HostConfig.Privileged}}', $c1) | Select-Object -Last 1).ToString().Trim()
+    Assert-Condition ($isPrivileged -ceq 'false') 'Container runs non-privileged (HostConfig.Privileged=false)'
+
     $sysCheck = (Invoke-CheckedDocker @(
         'exec', $c1, 'bash', '-lc',
-        'echo "UID=$(id -u)"; echo "GID=$(id -g)"; echo "USER=$(whoami)"; echo "ARCH=$(uname -m)"; echo "LANG=$LANG"; echo "PID1=$(cat /proc/1/comm)"'
+        'echo "UID=$(id -u)"; echo "GID=$(id -g)"; echo "USER=$(whoami)"; echo "ARCH=$(uname -m)"; echo "LANG=$LANG"; echo "PID1=$(cat /proc/1/comm)"; test ! -e /var/run/docker.sock && echo "NO_DOCKER_SOCK=1"'
     )) -join "`n"
-    Assert-Condition ($sysCheck -match 'UID=1000' -and $sysCheck -match 'GID=1000' -and $sysCheck -match 'USER=agent') 'Container executes as non-root agent (1000:1000)'
+    Assert-Condition ($sysCheck -match 'UID=1000' -and $sysCheck -match 'GID=1000' -and $sysCheck -match 'USER=agent') 'Container executes as dedicated non-root agent (1000:1000)'
     Assert-Condition ($sysCheck -match 'LANG=en_US\.UTF-8') 'UTF-8 locale en_US.UTF-8 is active'
     Assert-Condition ($sysCheck -match 'PID1=tini') 'tini is PID 1 for signal handling and process reaping'
+    Assert-Condition ($sysCheck -match 'NO_DOCKER_SOCK=1') 'Host Docker socket is not exposed inside the container'
     if ($ExpectedArch -ceq 'amd64') {
         Assert-Condition ($sysCheck -match 'ARCH=x86_64') 'Runtime kernel/userland architecture is native x86_64'
     } elseif ($ExpectedArch -ceq 'arm64') {
         Assert-Condition ($sysCheck -match 'ARCH=aarch64') 'Runtime kernel/userland architecture is native aarch64'
     }
 
-    # 5. Runtime agent identity applied without rebuilding image
+    # 6. Administrative autonomy inside the container without interactive prompts + confined capabilities
+    $sudoScript = @'
+set -e
+SUDO_UID="$(sudo -n id -u)"
+test "$SUDO_UID" = "0"
+sudo -n sh -c 'echo "system-layer-marker" > /etc/soveraign-sudo-smoke'
+test "$(cat /etc/soveraign-sudo-smoke)" = "system-layer-marker"
+sudo -n apt-get --version | head -n 1
+CAP_EFF_HEX="$(sudo -n awk '/^CapEff:/ {print $2}' /proc/self/status)"
+echo "CAP_EFF=$CAP_EFF_HEX"
+# Verify CAP_SYS_ADMIN (bit 21 = 0x200000) is NOT granted under default Docker confinement
+if (( (16#$CAP_EFF_HEX & 0x200000) != 0 )); then
+    echo "UNEXPECTED_CAP_SYS_ADMIN" >&2
+    exit 1
+fi
+echo "SUDO_AUTONOMY_CONFINED=OK"
+'@ -replace "`r", ''
+    $sudoOut = (Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', $sudoScript)) -join "`n"
+    Assert-Condition ($sudoOut -match 'SUDO_AUTONOMY_CONFINED=OK') 'Passwordless in-container sudo succeeds without prompts while Docker capability confinement holds (no CAP_SYS_ADMIN)'
+
+    # 7. Runtime agent identity applied without rebuilding image
     $idCheck = (Invoke-CheckedDocker @(
         'exec', $c1, 'bash', '-lc',
         'echo "GIT_NAME=$(git config user.name)"; echo "GIT_EMAIL=$(git config user.email)"; grep -E "^SOVERAIGN_AGENT_NAME=" "$HOME/.config/soveraign/identity.env"'
@@ -108,7 +172,7 @@ try {
     Assert-Condition ($idCheck -match 'GIT_NAME=Smoke Agent \(Bot\)' -and $idCheck -match 'GIT_EMAIL=smoke-agent@example\.invalid') 'Runtime Git identity configured via environment variables'
     Assert-Condition ($idCheck -match 'SOVERAIGN_AGENT_NAME=smoke-agent') 'Runtime agent identity metadata persisted to ~/.config/soveraign/identity.env'
 
-    # 6. Primary stack: .NET 10 LTS + .NET 11 STS + PowerShell 7
+    # 8. Primary stack: .NET 10 LTS + .NET 11 STS + PowerShell 7
     $dotnetSdks = (Invoke-CheckedDocker @('exec', $c1, 'dotnet', '--list-sdks')) -join "`n"
     Assert-Condition ($dotnetSdks -match '(?m)^10\.0\.') '.NET 10 LTS SDK is installed'
     Assert-Condition ($dotnetSdks -match '(?m)^11\.0\.') '.NET 11 STS SDK is installed'
@@ -116,7 +180,7 @@ try {
     $pwshVer = (Invoke-CheckedDocker @('exec', $c1, 'pwsh', '-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()')) -join ''
     Assert-Condition ($pwshVer.Trim() -match '^7\.') "PowerShell 7 is operational ($($pwshVer.Trim()))"
 
-    # 7. Complementary stacks & developer/infrastructure tools
+    # 9. Complementary stacks & developer/infrastructure tools
     $toolCmd = @'
 set -e
 node --version
@@ -152,27 +216,60 @@ helm version --short
     $null = Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', $toolCmd)
     Assert-Condition $true 'All complementary stacks, developer tools, and infrastructure CLIs operate natively'
 
-    # 8. Agent runtimes (no credentials or billable inference)
-    $runtimeCmd = @'
-set -e
-codex --version
-opencode --version
-copilot --version
-test -x "$(command -v freebuff)"
-soveraign-install-runtime list
-test ! -x /usr/local/bin/claude
-test ! -x /usr/local/bin/agy
-'@ -replace "`r", ''
-    $runtimeOut = (Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', $runtimeCmd)) -join "`n"
-    Assert-Condition ($runtimeOut -match 'claude' -and $runtimeOut -match 'antigravity') 'Pre-installed agent runtimes operational and proprietary runtimes excluded from base image'
+    # 10. Post-deployment official runtime installer interface (zero credentials, zero inference)
+    $listOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', 'list')) -join "`n"
+    Assert-Condition (
+        $listOut -match '\bcodex\b' -and
+        $listOut -match '\bclaude\b' -and
+        $listOut -match '\bantigravity\b' -and
+        $listOut -match '\bopencode\b' -and
+        $listOut -match '\bcopilot\b' -and
+        $listOut -match '\bfreebuff\b'
+    ) 'soveraign-install-runtime lists all six supported official runtimes'
 
-    # 9. tmux session persistence across client disconnection
+    # Verify root guard refuses sudo invocation
+    $rootGuardOut = & docker exec $c1 sudo -n soveraign-install-runtime codex 2>&1
+    Assert-Condition ($LASTEXITCODE -ne 0 -and (($rootGuardOut -join "`n") -match 'Do not run soveraign-install-runtime as root')) 'soveraign-install-runtime refuses execution as root/sudo to protect persistent home ownership'
+
+    $installedBins = @()
+    if (-not $SkipRuntimeInstall -and $RuntimeSmokeTargets.Count -gt 0) {
+        $binMap = @{
+            codex       = 'codex'
+            claude      = 'claude'
+            antigravity = 'agy'
+            opencode    = 'opencode'
+            copilot     = 'copilot'
+            freebuff    = 'freebuff'
+        }
+        foreach ($rt in $RuntimeSmokeTargets) {
+            if (-not $binMap.ContainsKey($rt)) {
+                throw "Unsupported runtime smoke target '$rt'."
+            }
+            $bin = $binMap[$rt]
+            $installOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', $rt)) -join "`n"
+            Assert-Condition ($installOut -match "Verified '$rt': /home/agent/") "Official runtime '$rt' installed into persistent /home/agent and resolved cleanly"
+
+            # Verify binary runs --version without credentials or billable inference
+            if ($rt -cne 'freebuff') {
+                $verOut = (Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', "$bin --version")) -join "`n"
+                Assert-Condition ($verOut.Trim() -ne '') "Installed runtime '$rt' ($bin --version) operates natively without credentials"
+            }
+
+            # Verify independent update works cleanly
+            $updateOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', 'update', $rt)) -join "`n"
+            Assert-Condition ($updateOut -match "Verified '$rt': /home/agent/") "Official runtime '$rt' updates cleanly via soveraign-install-runtime update"
+
+            $installedBins += $bin
+        }
+    }
+
+    # 11. tmux session persistence across client disconnection
     $null = Invoke-CheckedDocker @('exec', $c1, 'tmux', 'new-session', '-d', '-s', 'soveraign-test', 'sleep 300')
     $tmuxSessions = (Invoke-CheckedDocker @('exec', $c1, 'tmux', 'list-sessions', '-F', '#{session_name}')) -join "`n"
     Assert-Condition ($tmuxSessions -match '(?m)^soveraign-test$') 'tmux session survives client detachment and docker exec reconnection'
     $null = Invoke-CheckedDocker @('exec', $c1, 'tmux', 'kill-session', '-t', 'soveraign-test')
 
-    # 10. Representative .NET 10 + .NET 11 native build and execution
+    # 12. Representative .NET 10 + .NET 11 native build and execution
     $null = Invoke-CheckedDocker @('cp', $fixtureDir, "${c1}:/tmp/dotnet-smoke")
     $dotnetRunOut = (Invoke-CheckedDocker @(
         'exec', $c1, 'bash', '-lc',
@@ -180,7 +277,22 @@ test ! -x /usr/local/bin/agy
     )) -join "`n"
     Assert-Condition ($dotnetRunOut -match 'SMOKE_OK\|net10\.0' -and $dotnetRunOut -match 'SMOKE_OK\|net11\.0') 'Representative .NET 10 and .NET 11 project builds and executes natively'
 
-    # 11. Persistent state survives container replacement without overwriting user customizations
+    # 13. Host-controlled lifecycle operations (pause/unpause, stop/start preserve container writable layer)
+    $null = Invoke-CheckedDocker @('pause', $c1)
+    $pausedState = (Invoke-CheckedDocker @('inspect', '--format', '{{.State.Paused}}', $c1) | Select-Object -Last 1).ToString().Trim()
+    Assert-Condition ($pausedState -ceq 'true') 'Host-controlled docker pause freezes the container instance'
+
+    $null = Invoke-CheckedDocker @('unpause', $c1)
+    $unpausedState = (Invoke-CheckedDocker @('inspect', '--format', '{{.State.Paused}}', $c1) | Select-Object -Last 1).ToString().Trim()
+    Assert-Condition ($unpausedState -ceq 'false') 'Host-controlled docker unpause resumes the container instance'
+
+    $null = Invoke-CheckedDocker @('stop', '-t', '5', $c1)
+    $null = Invoke-CheckedDocker @('start', $c1)
+    Start-Sleep -Seconds 2
+    $restartLayerCheck = (Invoke-CheckedDocker @('exec', $c1, 'cat', '/etc/soveraign-sudo-smoke')) -join "`n"
+    Assert-Condition ($restartLayerCheck.Trim() -ceq 'system-layer-marker') 'Ordinary container stop/start preserves container writable-layer modifications'
+
+    # 14. Persistent state & installed runtimes survive container replacement while system layer resets cleanly
     $null = Invoke-CheckedDocker @(
         'exec', $c1, 'bash', '-lc',
         'echo "persisted-home-state" > "$HOME/.agent/marker.txt"; echo "# user-custom-marker" >> "$HOME/.bashrc"; echo "persisted-work-state" > /workspace/work-marker.txt'
@@ -190,8 +302,6 @@ test ! -x /usr/local/bin/agy
     $null = Invoke-CheckedDocker @(
         'run', '-d',
         '--name', $c2,
-        '--security-opt', 'no-new-privileges:true',
-        '--cap-drop', 'ALL',
         '-e', 'SOVERAIGN_AGENT_NAME=smoke-agent-v2',
         '-v', "${homeVol}:/home/agent",
         '-v', "${workVol}:/workspace",
@@ -199,13 +309,28 @@ test ! -x /usr/local/bin/agy
     )
     Start-Sleep -Seconds 2
 
-    $persistOut = (Invoke-CheckedDocker @(
-        'exec', $c2, 'bash', '-lc',
-        'set -e; cat "$HOME/.agent/marker.txt"; grep -F "# user-custom-marker" "$HOME/.bashrc"; cat /workspace/work-marker.txt'
-    )) -join "`n"
-    Assert-Condition ($persistOut -match 'persisted-home-state' -and $persistOut -match '# user-custom-marker' -and $persistOut -match 'persisted-work-state') 'Persistent home, user customizations, and workspace survive container replacement'
+    $persistScript = @'
+set -e
+cat "$HOME/.agent/marker.txt"
+grep -F "# user-custom-marker" "$HOME/.bashrc"
+cat /workspace/work-marker.txt
+test ! -e /etc/soveraign-sudo-smoke
+echo "SYSTEM_LAYER_RESET=OK"
+'@ -replace "`r", ''
+    $persistOut = (Invoke-CheckedDocker @('exec', $c2, 'bash', '-lc', $persistScript)) -join "`n"
+    Assert-Condition (
+        $persistOut -match 'persisted-home-state' -and
+        $persistOut -match '# user-custom-marker' -and
+        $persistOut -match 'persisted-work-state' -and
+        $persistOut -match 'SYSTEM_LAYER_RESET=OK'
+    ) 'Persistent home, user customizations, and workspace survive container replacement while non-volume system changes reset cleanly'
 
-    # 12. Optional external Docker engine check (when explicitly authorized)
+    foreach ($bin in $installedBins) {
+        $resolvedAfter = (Invoke-CheckedDocker @('exec', $c2, 'bash', '-lc', "command -v $bin")) -join ''
+        Assert-Condition ($resolvedAfter.Trim().StartsWith('/home/agent/')) "Post-deployment runtime '$bin' persists across container replacement ($($resolvedAfter.Trim()))"
+    }
+
+    # 15. Optional external Docker engine check (when explicitly authorized)
     if ($ExternalDockerHost) {
         $extDockerOut = (Invoke-CheckedDocker @(
             'exec', '-e', "DOCKER_HOST=$ExternalDockerHost", $c2, 'docker', 'version', '--format', '{{.Server.Version}}'
