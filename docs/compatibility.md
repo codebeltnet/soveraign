@@ -1,0 +1,78 @@
+# Public Compatibility Surface and Versioning Contract
+
+Soveraign adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). Semantic Versioning is treated as an explicit compatibility contract for supervisors operating Soveraign deployments, not merely a numbering convention.
+
+## 1. Version Calculation
+
+- **Tooling:** Standalone `minver-cli` pinned in `.config/dotnet-tools.json` (no placeholder `.csproj` files).
+- **Source of truth:** Annotated or lightweight Git tags with the `v` prefix (for example, `v0.1.0`, `v1.0.0`).
+- **Command:** `pwsh -NoProfile -File ./scripts/Get-SoveraignVersion.ps1`
+- **CI requirement:** Workflows check out full Git history and tags (`fetch-depth: 0`, `fetch-tags: true`) so version calculation is deterministic.
+
+## 2. Public Compatibility Surface
+
+The following interfaces constitute Soveraign's public compatibility surface. Incompatible changes to any item below require a **Major** release (or documented pre-`1.0.0` migration notes while in `0.x`) and explicit migration instructions in [CHANGELOG.md](../CHANGELOG.md).
+
+### 2.1 Container Identity and User Contract
+
+| Surface | Contract |
+|---|---|
+| Base OS family | Ubuntu LTS (`glibc`), native `linux/amd64` and `linux/arm64` |
+| Runtime user | Dedicated non-root user `agent`, UID `1000`, GID `1000` |
+| Home directory | `/home/agent` |
+| Default workspace | `/workspace` |
+| Init / Entrypoint | `/usr/bin/tini -- /usr/local/bin/soveraign-entrypoint` |
+| Default command | `sleep infinity` |
+| Locale & terminal | `LANG=en_US.UTF-8`, `LC_ALL=en_US.UTF-8`, `TERM=xterm-256color`, `COLORTERM=truecolor` |
+
+### 2.2 Persistent-State Layout
+
+| Path | Ownership | Purpose | Persistence Scope |
+|---|---|---|---|
+| `/home/agent` | `1000:1000` | Agent home directory, runtime auth, conversation history, skills, MCP config, shell customizations | Instance-local persistent volume |
+| `/home/agent/.local/bin` | `1000:1000` | User-installed binaries (including post-deployment runtimes such as `agy`) | Persists across container replacement |
+| `/home/agent/.local/npm-global` | `1000:1000` | User-level global npm packages (`NPM_CONFIG_PREFIX`, e.g., `claude`) | Persists across container replacement |
+| `/home/agent/.agent/skills` | `1000:1000` | Agent Skills directory | Persists across container replacement |
+| `/home/agent/.agent/mcp` | `1000:1000` | MCP configuration directory | Persists across container replacement |
+| `/home/agent/.config/soveraign/` | `1000:1000` | Entrypoint-managed `identity.env` and `gitconfig` include | Regenerated from runtime env on startup |
+| `/home/agent/.cache` | `1000:1000` | Package and build caches (can be mounted on a separate disposable cache volume) | Optional persistent cache volume |
+| `/workspace` | `1000:1000` | Repositories, Git worktrees, and active development workspaces | Instance-local persistent volume |
+| `/etc/soveraign/identity` | Read-only mount | Optional shared declarative identity/personality configuration | Supervisor-managed read-only mount |
+
+Skeleton defaults in `/etc/soveraign/skel` (`.bashrc`, `.bash_profile`, `.tmux.conf`, `.config/starship.toml`, `.config/powershell/Microsoft.PowerShell_profile.ps1`) are seeded **only when absent** and never overwrite supervisor or agent customizations.
+
+### 2.3 Documented Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `SOVERAIGN_AGENT_NAME` | `agent` | Logical identifier for the agent (exported and displayed in prompt/tmux). |
+| `SOVERAIGN_AGENT_DISPLAY_NAME` | Value of `SOVERAIGN_AGENT_NAME` | Human-readable display name for the agent. |
+| `SOVERAIGN_INSTANCE_NAME` | Container hostname | Logical label identifying this execution instance. |
+| `SOVERAIGN_GIT_USER_NAME` | *(unset)* | Configures `user.name` in managed `~/.config/soveraign/gitconfig` (included by `~/.gitconfig`). |
+| `SOVERAIGN_GIT_USER_EMAIL` | *(unset)* | Configures `user.email` in managed `~/.config/soveraign/gitconfig` (included by `~/.gitconfig`). |
+| `SOVERAIGN_WORKSPACE_DIR` | `/workspace` | Working directory path initialized by entrypoint. |
+| `SOVERAIGN_PERSONALITY_DIR` | `/etc/soveraign/identity` | Path to optional read-only shared declarative identity/personality files. |
+| `DOCKER_HOST` | *(unset)* | Optional explicit endpoint for an isolated external rootless or remote Docker engine. |
+| `TZ` | `UTC` | Container timezone. |
+
+### 2.4 Operational Commands
+
+- `/usr/local/bin/soveraign-entrypoint` — Non-root startup initializer invoked by `tini`.
+- `/usr/local/bin/soveraign-install-runtime <list|claude|antigravity|all>` — Official post-deployment installer for proprietary runtimes into persistent `~/.local`.
+- `docker/compose.yaml` — Reference least-privilege Compose deployment definition.
+
+## 3. OCI Image Tagging Policy
+
+Following Codebelt container conventions:
+
+- **Exact version tags:** Every release publishes an exact semantic version tag (e.g., `ghcr.io/codebeltnet/soveraign:0.1.0`) referencing a verified multi-architecture OCI index (`linux/amd64` + `linux/arm64`).
+- **Major-version convenience tags:** Supported via `scripts/Resolve-OciTagPlan.ps1 -IncludeMajorConvenienceTag` (e.g., `0` once the applicable release policy is enabled during promotion).
+- **Prerelease isolation:** Prerelease versions (e.g., `0.1.0-alpha.0.1`) publish only their exact prerelease tag and **never** overwrite stable or major-version convenience tags.
+- **No `:latest` tag:** Soveraign never generates or publishes `:latest`. Deployments should pin either exact release versions (`0.1.0`) or immutable digests (`@sha256:...`).
+- **Private registry initially:** Published privately to `ghcr.io/codebeltnet/soveraign` until public release is explicitly authorized.
+
+## 4. Breaking Changes and Migrations
+
+- **Patch releases (`x.y.Z`):** Security updates, bug fixes, and non-breaking patch/minor tool updates that preserve all documented interfaces and SDK major channels.
+- **Minor releases (`x.Y.0`):** Backward-compatible additions such as new tools, optional environment variables, or additional supported SDK channels.
+- **Major releases (`X.0.0`):** Incompatible changes to UID/GID, persistent directory layout, documented environment variables, base OS LTS major upgrades, or removal of deprecated SDK channels or commands. Always accompanied by explicit migration steps in `CHANGELOG.md`.
