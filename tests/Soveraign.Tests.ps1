@@ -1,0 +1,244 @@
+#requires -Version 7.0
+
+BeforeAll {
+    $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    $script:GetVersionScript = Join-Path $script:RepoRoot 'scripts/Get-SoveraignVersion.ps1'
+    $script:TagPlanScript = Join-Path $script:RepoRoot 'scripts/Resolve-OciTagPlan.ps1'
+    $script:DockerfilePath = Join-Path $script:RepoRoot 'docker/Dockerfile'
+    $script:ComposePath = Join-Path $script:RepoRoot 'docker/compose.yaml'
+    $script:EntrypointPath = Join-Path $script:RepoRoot 'docker/entrypoint.sh'
+    $script:RuntimeInstallerPath = Join-Path $script:RepoRoot 'docker/scripts/soveraign-install-runtime'
+    $script:ToolManifestPath = Join-Path $script:RepoRoot '.config/dotnet-tools.json'
+    $script:WorkflowsDir = Join-Path $script:RepoRoot '.github/workflows'
+}
+
+Describe 'MinVer standalone versioning' {
+    It 'pins minver-cli in .config/dotnet-tools.json without any placeholder .csproj at repo root' {
+        Test-Path -LiteralPath $script:ToolManifestPath | Should -BeTrue
+        $manifest = Get-Content -LiteralPath $script:ToolManifestPath -Raw | ConvertFrom-Json
+        $manifest.tools.'minver-cli'.version | Should -Match '^\d+\.\d+\.\d+'
+        @(Get-ChildItem -LiteralPath $script:RepoRoot -Filter '*.csproj').Count | Should -Be 0
+    }
+
+    It 'calculates a valid SemVer 2.0 version from Git history' {
+        $info = & $script:GetVersionScript -RepoRoot $script:RepoRoot -AsObject
+        $info.Version | Should -Match '^\d+\.\d+\.\d+'
+        $info.Major | Should -BeGreaterOrEqual 0
+    }
+}
+
+Describe 'OCI image tag plan policy' {
+    It 'emits only exact version tag by default for stable releases and never emits :latest' {
+        $plan = & $script:TagPlanScript -Version '0.1.0' -Repository 'ghcr.io/codebeltnet/soveraign'
+        $plan.IsPrerelease | Should -BeFalse
+        $plan.ExactTags | Should -Be @('ghcr.io/codebeltnet/soveraign:0.1.0')
+        $plan.ConvenienceTags | Should -BeNullOrEmpty
+        $plan.Tags | Should -Not -Contain 'ghcr.io/codebeltnet/soveraign:latest'
+    }
+
+    It 'emits major convenience tag when explicitly enabled for stable releases' {
+        $plan = & $script:TagPlanScript -Version '0.1.0' -Repository 'codebeltnet/soveraign' -IncludeMajorConvenienceTag
+        $plan.ExactTags | Should -Be @('codebeltnet/soveraign:0.1.0')
+        $plan.ConvenienceTags | Should -Be @('codebeltnet/soveraign:0')
+        $plan.Tags | Should -Be @('codebeltnet/soveraign:0.1.0', 'codebeltnet/soveraign:0')
+    }
+
+    It 'never emits convenience or stable tags for prereleases even when -IncludeMajorConvenienceTag is passed' {
+        $plan = & $script:TagPlanScript -Version '0.1.0-alpha.0.3' -Repository 'ghcr.io/codebeltnet/soveraign' -IncludeMajorConvenienceTag
+        $plan.IsPrerelease | Should -BeTrue
+        $plan.ExactTags | Should -Be @('ghcr.io/codebeltnet/soveraign:0.1.0-alpha.0.3')
+        $plan.ConvenienceTags | Should -BeNullOrEmpty
+        $plan.Tags | Should -Be @('ghcr.io/codebeltnet/soveraign:0.1.0-alpha.0.3')
+    }
+
+    It 'strips SemVer build metadata from OCI tags' {
+        $plan = & $script:TagPlanScript -Version '1.2.3+build.42' -Repository 'ghcr.io/codebeltnet/soveraign'
+        $plan.OciVersionTag | Should -Be '1.2.3'
+    }
+
+    It 'rejects invalid SemVer input' {
+        { & $script:TagPlanScript -Version 'not-a-version' } | Should -Throw
+    }
+}
+
+Describe 'Dockerfile architecture, autonomy, and runtime separation invariants' {
+    BeforeAll {
+        $script:Dockerfile = Get-Content -LiteralPath $script:DockerfilePath -Raw
+    }
+
+    It 'uses official Ubuntu 26.04 LTS foundation and .NET 10 LTS + 11 STS Resolute SDKs' {
+        $script:Dockerfile | Should -Match 'ARG UBUNTU_VERSION=26\.04'
+        $script:Dockerfile | Should -Match 'FROM ubuntu:\$\{UBUNTU_VERSION\}'
+        $script:Dockerfile | Should -Match 'ARG DOTNET_LTS_CHANNEL=10\.0'
+        $script:Dockerfile | Should -Match 'ARG DOTNET_STS_CHANNEL=11\.0'
+    }
+
+    It 'runs as dedicated non-root agent user with passwordless in-container sudo and tini entrypoint' {
+        $script:Dockerfile | Should -Match '(?m)^\s+sudo\s*\\$'
+        $script:Dockerfile | Should -Match 'NOPASSWD:ALL'
+        $script:Dockerfile | Should -Match 'visudo -cf'
+        $script:Dockerfile | Should -Match 'USER \$\{AGENT_UID\}:\$\{AGENT_GID\}'
+        $script:Dockerfile | Should -Match 'ENTRYPOINT \["/usr/bin/tini", "--", "/usr/local/bin/soveraign-entrypoint"\]'
+    }
+
+    It 'keeps all AI agent runtimes out of the distributable base image' {
+        $script:Dockerfile | Should -Not -Match '@openai/codex'
+        $script:Dockerfile | Should -Not -Match 'opencode-ai'
+        $script:Dockerfile | Should -Not -Match '@opencode/cli'
+        $script:Dockerfile | Should -Not -Match '@github/copilot'
+        $script:Dockerfile | Should -Not -Match 'freebuff'
+        $script:Dockerfile | Should -Not -Match '@anthropic-ai/claude-code'
+        $script:Dockerfile | Should -Not -Match 'claude\.ai/install\.sh'
+        $script:Dockerfile | Should -Not -Match 'antigravity\.google'
+        $script:Dockerfile | Should -Not -Match 'gh\.io/copilot-install'
+    }
+
+    It 'does not install a Docker daemon inside the image' {
+        $script:Dockerfile | Should -Match 'docker-ce-cli'
+        $script:Dockerfile | Should -Not -Match '(?m)^\s+docker-ce\s*\\?$'
+    }
+
+    It 'uses Unix LF line endings in entrypoint and runtime installer scripts' {
+        $entrypointBytes = [System.IO.File]::ReadAllBytes($script:EntrypointPath)
+        ($entrypointBytes -contains 13) | Should -BeFalse
+
+        $installerBytes = [System.IO.File]::ReadAllBytes($script:RuntimeInstallerPath)
+        ($installerBytes -contains 13) | Should -BeFalse
+    }
+}
+
+Describe 'Post-deployment official runtime installer contract' {
+    BeforeAll {
+        $script:Installer = Get-Content -LiteralPath $script:RuntimeInstallerPath -Raw
+    }
+
+    It 'supports all six official runtimes plus list and update commands' {
+        $script:Installer | Should -Match 'SUPPORTED_RUNTIMES=\(codex claude antigravity opencode copilot freebuff\)'
+        $script:Installer | Should -Match '(?m)^\s+list\)'
+        $script:Installer | Should -Match '(?m)^\s+update\)'
+    }
+
+    It 'uses verified official upstream channels and persistent user directories' {
+        $script:Installer | Should -Match '@openai/codex'
+        $script:Installer | Should -Match 'https://claude\.ai/install\.sh'
+        $script:Installer | Should -Match 'https://antigravity\.google/cli/install\.sh'
+        $script:Installer | Should -Match '@opencode/cli'
+        $script:Installer | Should -Match 'https://gh\.io/copilot-install'
+        $script:Installer | Should -Match 'install_npm_runtime "freebuff" "freebuff" "freebuff"'
+    }
+
+    It 'enforces non-root execution, native architecture checks, and binary resolution verification' {
+        $script:Installer | Should -Match 'id -u'
+        $script:Installer | Should -Match 'x86_64\|aarch64'
+        $script:Installer | Should -Match 'verify_installed'
+    }
+
+    It 'verifies all six supported runtimes by default in container smoke tests including post-replacement execution' {
+        $smokeScript = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'scripts/Test-SoveraignContainer.ps1') -Raw
+        $smokeScript | Should -Match "@\('codex', 'claude', 'antigravity', 'opencode', 'copilot', 'freebuff'\)"
+        $smokeScript | Should -Match 'Test-RuntimeExecutable'
+        $smokeScript | Should -Match 'Test-RuntimeAttribution'
+        $smokeScript | Should -Match "-Phase 'post-replacement'"
+    }
+}
+
+Describe 'Identity-first attribution principle and provisioning contract' {
+    BeforeAll {
+        $script:AgentsMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'AGENTS.md') -Raw
+        $script:ReadmeMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw
+        $script:ArchMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/architecture.md') -Raw
+        $script:RuntimesMd = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/runtimes.md') -Raw
+        $script:Installer = Get-Content -LiteralPath $script:RuntimeInstallerPath -Raw
+    }
+
+    It 'consolidates the fifth foundational principle into AGENTS.md, README.md, and docs/architecture.md' {
+        foreach ($doc in @($script:AgentsMd, $script:ReadmeMd, $script:ArchMd)) {
+            $doc | Should -Match 'Attribute the identity, not the intelligence\.'
+            $doc | Should -Not -Match '(?i)\bfour foundational principles\b'
+        }
+        $script:AgentsMd | Should -Match 'five foundational principles'
+        $script:ArchMd | Should -Match 'Five foundational principles'
+        $script:ArchMd | Should -Match '### ADR-007:'
+    }
+
+    It 'documents runtime attribution configuration, limitations, and separation from Codebelt Agentic in docs/runtimes.md' {
+        $script:RuntimesMd | Should -Match 'Identity-First Attribution Configuration'
+        $script:RuntimesMd | Should -Match 'Codebelt Agentic'
+        $script:RuntimesMd | Should -Match 'validate-commit-trailers\.ps1'
+        $script:RuntimesMd | Should -Match 'git-remote-release'
+        $script:RuntimesMd | Should -Match 'commit_attribution_enabled'
+        $script:RuntimesMd | Should -Match 'core\.hooksPath'
+    }
+
+    It 'integrates safe, idempotent attribution provisioning for all six runtimes without global Git hooks' {
+        foreach ($rt in @('codex', 'claude', 'antigravity', 'opencode', 'copilot', 'freebuff')) {
+            $script:Installer | Should -Match "configure_runtime_attribution `"$rt`""
+        }
+        $script:Installer | Should -Match 'ATTRIBUTION_BLOCK_START="<!-- soveraign:identity-first-attribution:start -->"'
+        $script:Installer | Should -Match 'ATTRIBUTION_BLOCK_END="<!-- soveraign:identity-first-attribution:end -->"'
+        $script:Installer | Should -Match 'sessionUrl: false'
+        $script:Installer | Should -Match 'includeCoAuthoredBy: false'
+        $script:Installer | Should -Match 'trigger: always_on'
+        $script:Installer | Should -Match 'soveraign-attribution\.md'
+        $script:Installer | Should -Not -Match 'core\.hooksPath'
+        $script:Installer | Should -Not -Match 'aicia'
+    }
+}
+
+Describe 'Docker Compose autonomy, host isolation, and instance-scoped persistence defaults' {
+    BeforeAll {
+        $script:Compose = Get-Content -LiteralPath $script:ComposePath -Raw
+    }
+
+    It 'preserves privileged false without blocking legitimate in-container sudo' {
+        $script:Compose | Should -Match 'privileged:\s*false'
+        $script:Compose | Should -Not -Match 'no-new-privileges:true'
+        $script:Compose | Should -Not -Match 'cap_drop:\s*\r?\n\s*-\s*ALL'
+    }
+
+    It 'does not mount host rootful Docker socket or expose public ports by default' {
+        $script:Compose | Should -Not -Match '/var/run/docker\.sock'
+        $script:Compose | Should -Not -Match '(?m)^\s+ports:'
+    }
+
+    It 'scopes Compose project name and volumes per instance rather than a fixed project name' {
+        $script:Compose | Should -Not -Match '(?m)^name:\s*soveraign\s*$'
+        $script:Compose | Should -Match '(?m)^name:\s*\$\{COMPOSE_PROJECT_NAME:-\$\{SOVERAIGN_INSTANCE_NAME:-soveraign-agent\}\}'
+    }
+
+    It 'defines persistent volumes and explicit restart policy without redundant init or :latest' {
+        $script:Compose | Should -Match 'restart:\s*unless-stopped'
+        $script:Compose | Should -Not -Match '(?m)^\s*init:\s*true\b'
+        $script:Compose | Should -Match 'soveraign_home:/home/agent'
+        $script:Compose | Should -Match 'soveraign_workspace:/workspace'
+        $script:Compose | Should -Match 'soveraign_cache:/home/agent/\.cache'
+        $script:Compose | Should -Not -Match ':latest'
+    }
+}
+
+Describe 'GitHub Actions workflow policy invariants' {
+    It 'uses fixed runner labels, release tags for Codebelt actions, and full commit SHAs for third-party actions' {
+        $workflowFiles = Get-ChildItem -LiteralPath $script:WorkflowsDir -Filter '*.yml'
+        $workflowFiles.Count | Should -BeGreaterThan 0
+
+        foreach ($file in $workflowFiles) {
+            $content = Get-Content -LiteralPath $file.FullName -Raw
+            $content | Should -Not -Match 'ubuntu-latest'
+            $content | Should -Not -Match 'windows-latest'
+
+            $usesMatches = [regex]::Matches($content, '(?m)^\s*uses:\s*([^\s#]+)')
+            foreach ($match in $usesMatches) {
+                $actionRef = $match.Groups[1].Value
+                if ($actionRef.StartsWith('./')) {
+                    continue
+                }
+                if ($actionRef.StartsWith('codebeltnet/')) {
+                    $actionRef | Should -Match '^codebeltnet/[^@]+@v\d+(\.\d+)*$'
+                }
+                else {
+                    $actionRef | Should -Match '^[^@]+@[0-9a-f]{40}$'
+                }
+            }
+        }
+    }
+}

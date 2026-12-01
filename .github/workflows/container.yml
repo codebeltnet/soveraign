@@ -1,0 +1,194 @@
+name: Native Container Build and Verification
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: Target private OCI repository without tag
+        type: string
+        required: false
+        default: ghcr.io/codebeltnet/soveraign
+      version:
+        description: Explicit semantic version override (defaults to MinVer)
+        type: string
+        required: false
+        default: ''
+      push-by-digest:
+        description: Push the verified architecture OCI archive to the private registry after native smoke tests pass
+        type: boolean
+        required: false
+        default: false
+      runtime-smoke-targets:
+        description: Comma-separated official runtime targets to verify natively (or 'none' to skip)
+        type: string
+        required: false
+        default: 'codex,claude,antigravity,opencode,copilot,freebuff'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Native ${{ matrix.arch.architecture }}
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - { architecture: amd64, runner: ubuntu-26.04 }
+          - { architecture: arm64, runner: ubuntu-26.04-arm }
+    steps:
+      - name: Check out repository with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install .NET SDK for MinVer tool execution
+        uses: codebeltnet/install-dotnet@v3.2.0
+        with:
+          versionPrecision: patch
+
+      - name: Free unused runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/swift \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Skopeo for lossless OCI archive loading and transfer
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+
+      - name: Enable Buildx OCI exporter
+        run: docker buildx create --name soveraign-builder --driver docker-container --use
+
+      - id: build
+        name: Build once natively and export OCI archive
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch.architecture }}
+          TARGET_REPO: ${{ inputs.repository }}
+          VERSION_OVERRIDE: ${{ inputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $params = @{
+            Repository   = $env:TARGET_REPO
+            Platform     = "linux/$($env:TARGET_ARCH)"
+            ArchivePath  = "./artifacts/soveraign.$($env:TARGET_ARCH).oci.tar"
+            MetadataFile = "./artifacts/soveraign.$($env:TARGET_ARCH).json"
+            PassThru     = $true
+          }
+          if ($env:VERSION_OVERRIDE) {
+            $params.Version = $env:VERSION_OVERRIDE
+          }
+          $result = ./scripts/Build-SoveraignImage.ps1 @params
+          $result | Format-List
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "image-tag=$($result.ImageTag)" -Encoding utf8NoBOM
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$($result.Version)" -Encoding utf8NoBOM
+
+      - name: Reclaim Buildx container cache after OCI archive export
+        run: |
+          set -euo pipefail
+          docker buildx rm --force soveraign-builder
+          docker system prune -af --volumes
+          df -h /
+
+      - name: Load exact exported OCI archive into local Docker daemon
+        env:
+          TARGET_ARCH: ${{ matrix.arch.architecture }}
+          IMAGE_TAG: ${{ steps.build.outputs.image-tag }}
+        run: |
+          set -euo pipefail
+          skopeo copy \
+            "oci-archive:./artifacts/soveraign.${TARGET_ARCH}.oci.tar" \
+            "docker-daemon:${IMAGE_TAG}"
+
+      - name: Run native container smoke tests
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch.architecture }}
+          IMAGE_TAG: ${{ steps.build.outputs.image-tag }}
+          RUNTIME_SMOKE_TARGETS: ${{ inputs.runtime-smoke-targets }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $smokeParams = @{
+            ImageTag     = $env:IMAGE_TAG
+            ExpectedArch = $env:TARGET_ARCH
+          }
+          $rawTargets = if ($null -ne $env:RUNTIME_SMOKE_TARGETS) { $env:RUNTIME_SMOKE_TARGETS.Trim() } else { '' }
+          if ($rawTargets -ieq 'none') {
+            $smokeParams.SkipRuntimeInstall = $true
+          }
+          elseif ($rawTargets -ne '') {
+            $smokeParams.RuntimeSmokeTargets = @(
+              $rawTargets.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries) |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -ne '' }
+            )
+          }
+          ./scripts/Test-SoveraignContainer.ps1 @smokeParams
+
+      - name: Generate SPDX JSON SBOM for verified architecture image
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.build.outputs.image-tag }}
+          format: spdx-json
+          output-file: ./artifacts/soveraign.${{ matrix.arch.architecture }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Push verified architecture OCI archive to private registry without rebuild
+        if: ${{ inputs.push-by-digest }}
+        env:
+          TARGET_ARCH: ${{ matrix.arch.architecture }}
+          TARGET_REPO: ${{ inputs.repository }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          REGISTRY_HOST="${TARGET_REPO%%/*}"
+          AUTH_FILE="${RUNNER_TEMP}/skopeo-auth.json"
+          trap 'rm -f "$AUTH_FILE"' EXIT
+          printf '%s' "$REGISTRY_TOKEN" | skopeo login --authfile "$AUTH_FILE" --username "$REGISTRY_USER" --password-stdin "$REGISTRY_HOST"
+          skopeo copy \
+            --authfile "$AUTH_FILE" \
+            --preserve-digests \
+            --digestfile "./artifacts/digest.${TARGET_ARCH}.txt" \
+            "oci-archive:./artifacts/soveraign.${TARGET_ARCH}.oci.tar" \
+            "docker://${TARGET_REPO}:build-${RUN_ID}-${RUN_ATTEMPT}-${TARGET_ARCH}"
+          echo "Verified ${TARGET_ARCH} digest: $(cat "./artifacts/digest.${TARGET_ARCH}.txt")"
+
+      - name: Upload verification metadata, SBOM, and digest record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-verification-${{ matrix.arch.architecture }}
+          path: |
+            artifacts/soveraign.${{ matrix.arch.architecture }}.json
+            artifacts/soveraign.${{ matrix.arch.architecture }}.spdx.json
+            artifacts/soveraign.${{ matrix.arch.architecture }}.oci.tar.sha256
+            artifacts/digest.${{ matrix.arch.architecture }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  architecture-gate:
+    name: Both native architectures verified
+    if: ${{ always() }}
+    needs: [build-and-verify]
+    runs-on: ubuntu-26.04
+    steps:
+      - env:
+          RESULT: ${{ needs.build-and-verify.result }}
+        run: test "$RESULT" = "success"

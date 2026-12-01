@@ -1,0 +1,222 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: ghcr.io/codebeltnet/soveraign
+
+jobs:
+  validate:
+    name: Validate release tag, MinVer, and contracts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.minver.outputs.version }}
+      is-prerelease: ${{ steps.minver.outputs.is-prerelease }}
+    steps:
+      - name: Check out tagged commit with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install .NET SDK
+        uses: codebeltnet/install-dotnet@v3.2.0
+        with:
+          versionPrecision: patch
+
+      - id: minver
+        name: Verify MinVer version matches Git tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $info = ./scripts/Get-SoveraignVersion.ps1 -AsObject
+          $expectedTag = "v$($info.Version)"
+          if ($env:RELEASE_TAG -cne $expectedTag) {
+            throw "Git tag '$($env:RELEASE_TAG)' does not match MinVer calculated tag '$expectedTag'."
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$($info.Version)" -Encoding utf8NoBOM
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "is-prerelease=$($info.IsPrerelease.ToString().ToLowerInvariant())" -Encoding utf8NoBOM
+
+      - name: Install Pester 5 and run contract tests
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Install-PSResource -Name Pester -Version '5.7.1' -Repository PSGallery -TrustRepository -Scope CurrentUser
+          $config = New-PesterConfiguration
+          $config.Run.Path = './tests/Soveraign.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
+
+  containers:
+    needs: [validate]
+    uses: ./.github/workflows/container.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      repository: ghcr.io/codebeltnet/soveraign
+      version: ${{ needs.validate.outputs.version }}
+      push-by-digest: true
+      runtime-smoke-targets: 'codex,claude,antigravity,opencode,copilot,freebuff'
+
+  assemble-and-draft-release:
+    name: Assemble multi-arch OCI manifest, attest, and draft release
+    needs: [validate, containers]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Download verified AMD64 verification artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-verification-amd64
+          path: verified/amd64
+
+      - name: Download verified ARM64 verification artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-verification-arm64
+          path: verified/arm64
+
+      - id: assemble
+        name: Assemble multi-architecture OCI index from verified digests
+        shell: pwsh
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REPOSITORY: ${{ env.IMAGE_REPOSITORY }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $amd64Digest = (Get-Content -LiteralPath './verified/amd64/digest.amd64.txt' -Raw).Trim()
+          $arm64Digest = (Get-Content -LiteralPath './verified/arm64/digest.arm64.txt' -Raw).Trim()
+          if ($amd64Digest -cnotmatch '^sha256:[0-9a-f]{64}$' -or $arm64Digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            throw "Invalid verified architecture digests: amd64='$amd64Digest', arm64='$arm64Digest'."
+          }
+
+          $tagPlan = ./scripts/Resolve-OciTagPlan.ps1 -Version $env:RELEASE_VERSION -Repository $env:IMAGE_REPOSITORY
+          $registryHost = $env:IMAGE_REPOSITORY.Split('/')[0]
+          $env:REGISTRY_TOKEN | & docker login $registryHost --username $env:REGISTRY_USER --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "docker login to $registryHost failed." }
+
+          try {
+            $createArgs = @('buildx', 'imagetools', 'create')
+            foreach ($tag in $tagPlan.Tags) {
+              $createArgs += @('-t', $tag)
+            }
+            $createArgs += @(
+              "$($env:IMAGE_REPOSITORY)@$amd64Digest",
+              "$($env:IMAGE_REPOSITORY)@$arm64Digest"
+            )
+            & docker @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "docker buildx imagetools create failed." }
+
+            $primaryTag = $tagPlan.ExactTags[0]
+            $rawInspect = & docker buildx imagetools inspect --raw $primaryTag
+            if ($LASTEXITCODE -ne 0) { throw "Failed to inspect assembled manifest '$primaryTag'." }
+            $inspectText = (& docker buildx imagetools inspect $primaryTag) -join "`n"
+            if ($inspectText -notmatch [regex]::Escape($amd64Digest) -or $inspectText -notmatch [regex]::Escape($arm64Digest)) {
+              throw "Assembled OCI index does not reference both verified architecture digests."
+            }
+            if ($inspectText -match 'Digest:\s+(sha256:[0-9a-f]{64})') {
+              $indexDigest = $Matches[1]
+            } else {
+              throw "Unable to extract assembled OCI index digest from imagetools inspect output."
+            }
+
+            New-Item -ItemType Directory -Path './release-assets' -Force | Out-Null
+            Copy-Item './verified/amd64/soveraign.amd64.spdx.json' './release-assets/'
+            Copy-Item './verified/arm64/soveraign.arm64.spdx.json' './release-assets/'
+
+            $manifestRecord = [ordered]@{
+              version     = $env:RELEASE_VERSION
+              tag         = $env:RELEASE_TAG
+              commit      = $env:SOURCE_SHA
+              repository  = $env:IMAGE_REPOSITORY
+              indexDigest = $indexDigest
+              tags        = @($tagPlan.Tags)
+              architectures = [ordered]@{
+                'linux/amd64' = $amd64Digest
+                'linux/arm64' = $arm64Digest
+              }
+            }
+            $manifestRecord | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath './release-assets/soveraign-release-digests.json' -Encoding utf8NoBOM
+
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "index-digest=$indexDigest" -Encoding utf8NoBOM
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "amd64-digest=$amd64Digest" -Encoding utf8NoBOM
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "arm64-digest=$arm64Digest" -Encoding utf8NoBOM
+          }
+          finally {
+            & docker logout $registryHost 2>$null | Out-Null
+          }
+
+      - name: Attest build provenance for assembled multi-arch OCI index
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.index-digest }}
+          push-to-registry: true
+
+      - name: Attest SPDX SBOM for verified linux/amd64 image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.amd64-digest }}
+          sbom-path: ./release-assets/soveraign.amd64.spdx.json
+          push-to-registry: true
+
+      - name: Attest SPDX SBOM for verified linux/arm64 image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.arm64-digest }}
+          sbom-path: ./release-assets/soveraign.arm64.spdx.json
+          push-to-registry: true
+
+      - name: Create draft GitHub Release with verified digests and SBOMs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is-prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            ./release-assets/* \
+            --verify-tag \
+            --draft \
+            --generate-notes \
+            --title "$RELEASE_TAG" \
+            "${EXTRA_ARGS[@]}"

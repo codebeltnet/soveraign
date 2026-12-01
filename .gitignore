@@ -1,0 +1,31 @@
+# Local build and test artifacts
+artifacts/
+coverage/
+out/
+TestResults/
+*.oci.tar
+*.oci.tar.sha256
+*.spdx.json
+
+# Local environment overrides and secrets (never commit)
+.env
+.env.*
+!.env.example
+*.env
+!examples/*.env.example
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+
+# .NET build artifacts (fixtures and scratch)
+bin/
+obj/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vs/
+.idea/
+*.user
+*.suo
