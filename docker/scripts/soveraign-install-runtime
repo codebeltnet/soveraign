@@ -137,7 +137,7 @@ install_npm_runtime() {
 
 install_codex() {
     install_npm_runtime "codex" "@openai/codex" "codex"
-    echo "Run 'codex' to authenticate using an authorized OpenAI account or API key."
+    echo "Run 'codex login --device-auth' (recommended in headless containers) or 'codex login' to authenticate."
 }
 
 install_claude() {
@@ -147,17 +147,25 @@ install_claude() {
         exit 1
     fi
     verify_installed "claude" "claude"
-    echo "Run 'claude' to authenticate using an authorized Anthropic account or API key."
+    echo "Run 'claude auth login' (or 'claude') to authenticate using an authorized Anthropic account."
 }
 
 install_antigravity() {
-    echo "Installing/updating Google Antigravity CLI (agy) via official native installer into ${HOME}/.local/bin..."
-    if ! curl -fsSL https://antigravity.google/cli/install.sh | bash; then
-        echo "ERROR: Official Google Antigravity CLI installer (https://antigravity.google/cli/install.sh) failed." >&2
-        exit 1
+    if [[ -x "${HOME}/.local/bin/agy" ]]; then
+        echo "Updating Google Antigravity CLI (agy) via official 'agy update'..."
+        if ! "${HOME}/.local/bin/agy" update; then
+            echo "ERROR: Official Google Antigravity CLI updater ('agy update') failed." >&2
+            exit 1
+        fi
+    else
+        echo "Installing Google Antigravity CLI (agy) via official native installer into ${HOME}/.local/bin..."
+        if ! curl -fsSL https://antigravity.google/cli/install.sh | bash; then
+            echo "ERROR: Official Google Antigravity CLI installer (https://antigravity.google/cli/install.sh) failed." >&2
+            exit 1
+        fi
     fi
     verify_installed "antigravity" "agy"
-    echo "Run 'agy' to authenticate using an authorized Google account."
+    echo "Run 'agy' interactively inside tmux to authenticate using an authorized Google account."
 }
 
 install_opencode() {
