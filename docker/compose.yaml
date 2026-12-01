@@ -1,19 +1,15 @@
-name: soveraign
+name: ${COMPOSE_PROJECT_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
 
 services:
   agent:
     image: ${SOVERAIGN_IMAGE:-ghcr.io/codebeltnet/soveraign:0.1.0}
-    container_name: ${SOVERAIGN_CONTAINER_NAME:-soveraign-agent}
+    container_name: ${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
     hostname: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
     restart: unless-stopped
     init: true
     stdin_open: true
     tty: true
     privileged: false
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
     environment:
       SOVERAIGN_AGENT_NAME: ${SOVERAIGN_AGENT_NAME:-agent}
       SOVERAIGN_AGENT_DISPLAY_NAME: ${SOVERAIGN_AGENT_DISPLAY_NAME:-Soveraign Agent}
