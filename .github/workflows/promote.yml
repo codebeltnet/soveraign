@@ -1,0 +1,120 @@
+name: Promote Verified Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic version being promoted (e.g. 0.1.0)
+        type: string
+        required: true
+      source_digest:
+        description: Verified multi-arch OCI index digest (sha256:...)
+        type: string
+        required: true
+      source_repository:
+        description: Source private OCI repository without tag
+        type: string
+        required: true
+        default: ghcr.io/codebeltnet/soveraign
+      target_repository:
+        description: Target OCI repository without tag (keep private unless explicitly authorized)
+        type: string
+        required: true
+        default: ghcr.io/codebeltnet/soveraign
+      include_major_convenience_tag:
+        description: Also apply the major-version convenience tag (stable releases only)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-soveraign
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote verified OCI index without rebuild
+    runs-on: ubuntu-26.04
+    environment: Production
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out promotion scripts from default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install Skopeo
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+
+      - name: Promote verified multi-architecture digest without rebuilding
+        shell: pwsh
+        env:
+          PROMOTE_VERSION: ${{ inputs.version }}
+          SOURCE_DIGEST: ${{ inputs.source_digest }}
+          SOURCE_REPO: ${{ inputs.source_repository }}
+          TARGET_REPO: ${{ inputs.target_repository }}
+          INCLUDE_MAJOR: ${{ inputs.include_major_convenience_tag }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REGISTRY_USERNAME: ${{ secrets.TARGET_REGISTRY_USERNAME }}
+          TARGET_REGISTRY_PASSWORD: ${{ secrets.TARGET_REGISTRY_PASSWORD }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:SOURCE_DIGEST -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            throw "source_digest must be an immutable sha256 digest."
+          }
+
+          $planParams = @{
+            Version    = $env:PROMOTE_VERSION
+            Repository = $env:TARGET_REPO
+          }
+          if ($env:INCLUDE_MAJOR -ceq 'true') {
+            $planParams.IncludeMajorConvenienceTag = $true
+          }
+          $tagPlan = ./scripts/Resolve-OciTagPlan.ps1 @planParams
+
+          $authFile = Join-Path $env:RUNNER_TEMP 'promote-auth.json'
+          try {
+            $sourceHost = $env:SOURCE_REPO.Split('/')[0]
+            $targetHost = $env:TARGET_REPO.Split('/')[0]
+
+            if ($sourceHost -ceq 'ghcr.io') {
+              $env:GITHUB_TOKEN | & skopeo login --authfile $authFile --username $env:GITHUB_ACTOR --password-stdin ghcr.io
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to authenticate to source ghcr.io.' }
+            }
+
+            if ($targetHost -cne $sourceHost) {
+              if (-not $env:TARGET_REGISTRY_USERNAME -or -not $env:TARGET_REGISTRY_PASSWORD) {
+                throw "TARGET_REGISTRY_USERNAME and TARGET_REGISTRY_PASSWORD secrets are required for target registry '$targetHost'."
+              }
+              $env:TARGET_REGISTRY_PASSWORD | & skopeo login --authfile $authFile --username $env:TARGET_REGISTRY_USERNAME --password-stdin $targetHost
+              if ($LASTEXITCODE -ne 0) { throw "Failed to authenticate to target registry '$targetHost'." }
+            }
+
+            $sourceRef = "docker://$($env:SOURCE_REPO)@$($env:SOURCE_DIGEST)"
+            foreach ($targetTag in $tagPlan.Tags) {
+              Write-Host "Promoting $sourceRef -> docker://$targetTag (preserving exact digests)..."
+              $digestFile = Join-Path $env:RUNNER_TEMP 'promoted-digest.txt'
+              & skopeo copy --authfile $authFile --all --preserve-digests --digestfile $digestFile $sourceRef "docker://$targetTag"
+              if ($LASTEXITCODE -ne 0) { throw "skopeo copy failed for '$targetTag'." }
+
+              $actualDigest = (Get-Content -LiteralPath $digestFile -Raw).Trim()
+              if ($actualDigest -cne $env:SOURCE_DIGEST) {
+                throw "Promoted digest '$actualDigest' for '$targetTag' does not match verified source digest '$($env:SOURCE_DIGEST)'."
+              }
+              Write-Host "Verified $targetTag -> $actualDigest"
+            }
+          }
+          finally {
+            if (Test-Path -LiteralPath $authFile) {
+              Remove-Item -LiteralPath $authFile -Force
+            }
+          }
