@@ -1,75 +1,94 @@
 # Manual Acceptance Test Suite
 
-Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately run without consumer subscription credentials or billable model inference. This document defines the manual acceptance procedures used by a human supervisor to validate interactive authentication, real agent workflows, post-deployment proprietary runtimes, and external Docker engine authorization.
+Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately run without consumer subscription credentials or billable model inference. This document defines the manual acceptance procedures performed by a human operator to validate interactive provider authentication, live agent tasks, administrative autonomy, independent instance isolation, host-controlled kill switches, and external Docker engine authorization — especially on a native `linux/arm64` execution host.
 
 ## Prerequisites
 
-- A Linux execution host (AMD64 or ARM64) running Docker Engine with Docker Compose v2.
+- A Linux execution host (native AMD64 or native ARM64) running Docker Engine and Docker Compose v2.
 - A verified Soveraign image tag or immutable digest (e.g., `ghcr.io/codebeltnet/soveraign:0.1.0`).
-- Separate, dedicated test credentials or accounts owned by the agent (never the supervisor's personal credentials).
+- Authorized provider accounts/subscriptions (or dedicated scoped API keys) complying with the applicable provider terms in [docs/runtimes.md](runtimes.md).
 
-## Test 1: End-to-End Remote SSH + `tmux` Disconnection Survival
+## Test 1: Independent Instance Isolation and Remote SSH + `tmux` Survival
 
-1. Copy `examples/agent.env.example` to a private `.env` on the execution host and set a test agent identity.
-2. Start the container:
+1. Create two private `.env` files (`.env.inst-a` and `.env.inst-b`) with distinct lowercase `SOVERAIGN_INSTANCE_NAME` values (e.g., `accept-a` and `accept-b`), even if sharing the same `SOVERAIGN_AGENT_NAME`.
+2. Start both instances:
    ```bash
-   docker compose -f docker/compose.yaml --env-file .env up -d
+   docker compose -f docker/compose.yaml --env-file .env.inst-a up -d
+   docker compose -f docker/compose.yaml --env-file .env.inst-b up -d
    ```
-3. From your workstation, SSH into the host, enter the container, and start a `tmux` session:
+3. Verify isolated named volumes exist (`docker volume ls | grep accept-`): `accept-a_soveraign_home` and `accept-b_soveraign_home` are distinct.
+4. From your workstation, SSH into the host, enter `accept-a`, and start a `tmux` session:
    ```bash
-   docker exec -it soveraign-agent bash
+   docker exec -it accept-a bash
    tmux new-session -s accept-test
    ```
-4. Launch a long-running command inside `tmux` (e.g., `for i in $(seq 1 120); do date; sleep 1; done`).
-5. Close the SSH connection abruptly (or detach with `Ctrl+b d` and log out).
-6. Reconnect over SSH after 30 seconds and run:
+5. Write a marker file inside `accept-a` (`echo only-in-a > ~/.agent/isolation-check.txt`) and launch a long-running loop (`for i in $(seq 1 120); do date; sleep 1; done`).
+6. Detach (`Ctrl+b d`) or drop SSH abruptly, wait 30 seconds, reconnect, and run `docker exec -it accept-a tmux attach -t accept-test`.
+7. Verify `accept-b` does **not** see `~/.agent/isolation-check.txt`.
+8. **Pass criteria:** `tmux` continues uninterrupted across SSH disconnect, and both instances maintain completely isolated home/workspace volumes.
+
+## Test 2: Administrative Autonomy Inside Container vs. Host Isolation
+
+1. Inside `accept-a`, verify passwordless `sudo` and ordinary software installation without interactive prompts:
    ```bash
-   docker exec -it soveraign-agent tmux attach -t accept-test
+   sudo -n id
+   sudo -n apt-get update && sudo -n apt-get install -y --no-install-recommends sqlite3
+   sqlite3 --version
    ```
-7. **Pass criteria:** The session reattaches cleanly and the loop continued printing timestamps while disconnected.
+2. Verify host isolation boundaries:
+   - Container is not privileged (`docker inspect -f '{{.HostConfig.Privileged}}' accept-a` returns `false`).
+   - `/var/run/docker.sock` is not present inside the container.
+   - Host filesystem and operator home directory are not accessible.
+3. **Pass criteria:** Ordinary administrative operations succeed inside the container without interactive prompts while host isolation remains intact.
 
-## Test 2: Interactive Authentication for Pre-Installed Runtimes
+## Test 3: Explicit Post-Deployment Installation, Updates, and Interactive Authentication
 
-Inside a persistent `tmux` session, validate the runtimes you intend to operate:
-
-1. **OpenAI Codex CLI:** Run `codex` (or configure `OPENAI_API_KEY`) and complete official interactive login. Execute a minimal read-only prompt (e.g., summarize a file in `/workspace`).
-2. **OpenCode:** Run `opencode`, configure an official provider or custom endpoint, and execute a minimal prompt.
-3. **GitHub Copilot CLI:** Run `copilot`, complete interactive GitHub device authentication with the agent's entitled account, and verify a minimal prompt.
-4. **Freebuff:** Run `freebuff` (first run downloads and verifies the native platform binary) and verify TUI startup and response.
-5. **Pass criteria:** Interactive terminal rendering (UTF-8, colors, input) works smoothly; credentials persist in `/home/agent` after exiting and restarting the container.
-
-## Test 3: Post-Deployment Installation of Proprietary Runtimes
-
-1. Inside the container, run:
+1. Inside `accept-a` (as `agent`, **without** `sudo`), inspect and install the official runtimes you intend to operate:
    ```bash
    soveraign-install-runtime list
+   soveraign-install-runtime codex
    soveraign-install-runtime claude
    soveraign-install-runtime antigravity
+   # Optional: opencode, copilot, freebuff
    ```
-2. Verify both binaries resolve from persistent `~/.local`:
+2. Verify each installed executable resolves under persistent `/home/agent/.local`:
    ```bash
-   command -v claude
-   command -v agy
+   soveraign-install-runtime list
    ```
-3. Recreate the container (`docker compose -f docker/compose.yaml --env-file .env up -d --force-recreate`) without removing volumes.
-4. Re-enter the container and verify `claude --version` and `agy --version` (or `--help`) remain installed and operational.
-5. Complete interactive login where authorized and verify a representative task.
-6. **Pass criteria:** Both proprietary runtimes install cleanly from official sources into `/home/agent/.local` and survive container replacement.
+3. Inside a persistent `tmux` session, authenticate each chosen official runtime through its native login flow (or SSH port forwarding where loopback OAuth is needed) without extracting tokens or injecting unexpected metered API keys.
+4. Execute a small, real read-only engineering task (for example, summarizing a repository in `/workspace`) for each chosen runtime.
+5. Verify runtime updates work independently (`soveraign-install-runtime update <runtime>`).
+6. **Pass criteria:** Each selected official runtime installs and updates cleanly on the native architecture, authenticates natively, and completes a representative task with proper terminal rendering (UTF-8, colors, interactive input).
 
-## Test 4: Native Container Build Against an External Rootless/Remote Docker Engine
+## Test 4: Persistence Across Container Replacement vs. Non-Persistent System Layer
 
-1. Provision an isolated rootless Docker daemon or TLS-authenticated remote Docker engine (do **not** use the host rootful `/var/run/docker.sock`).
-2. Start Soveraign using `examples/compose.docker-remote.yaml` with `SOVERAIGN_DOCKER_HOST` configured.
-3. Inside the container, verify connectivity and build/run a minimal test image:
+1. Record installed runtimes in `~/.local`, custom `~/.bashrc`, workspace files in `/workspace`, and an OS package installed via `sudo apt-get` in Test 2 (`sqlite3`).
+2. Recreate the container without removing volumes:
+   ```bash
+   docker compose -f docker/compose.yaml --env-file .env.inst-a up -d --force-recreate
+   ```
+3. Re-enter `accept-a` and check:
+   - Installed runtimes (`soveraign-install-runtime list`), provider auth state, conversation history, `~/.bashrc`, and `/workspace` are **preserved**.
+   - System-level packages installed outside persistent volumes (`sqlite3`) are **absent** (confirming expected clean image replacement behavior) and can be restored via a provisioning script if desired.
+4. **Pass criteria:** Persistent home, workspaces, runtimes, and auth state survive container replacement; container starts immediately with zero automatic vendor downloads.
+
+## Test 5: Host-Controlled Lifecycle Operations and Kill Switch
+
+1. Start a long-running process inside `accept-a` (e.g., `sleep 600` in `tmux`).
+2. From the host, test each external operator control:
+   - **Pause / Resume:** `docker compose -f docker/compose.yaml --env-file .env.inst-a pause` -> confirm container is frozen -> `unpause`.
+   - **Network isolation:** `docker network disconnect accept-a_default accept-a` -> confirm outbound requests fail immediately -> `docker network connect accept-a_default accept-a`.
+   - **Emergency kill switch:** `docker compose -f docker/compose.yaml --env-file .env.inst-a kill` -> confirm immediate termination.
+   - **Clean restart:** `docker compose -f docker/compose.yaml --env-file .env.inst-a up -d` -> confirm idle container returns with persistent volumes intact and zero idle inference activity.
+3. **Pass criteria:** All host-level intervention controls act immediately and cannot be bypassed from inside the container.
+
+## Test 6: Backup, Restore, and Native External Docker Engine (Optional)
+
+1. Follow the backup and restore procedure in [docs/operations.md](operations.md) against `accept-a` into a scratch instance (`accept-restore-check`) and verify files and runtime binaries recover cleanly.
+2. If container builds inside the workspace are required, connect an isolated external rootless or mTLS remote Docker engine via [examples/compose.docker-remote.yaml](../examples/compose.docker-remote.yaml) and verify:
    ```bash
    docker version
    docker buildx version
    docker run --rm ubuntu:26.04 uname -m
    ```
-4. **Pass criteria:** Native container build and execution succeed against the external engine while the Soveraign container remains unprivileged (`privileged: false`, `cap_drop: [ALL]`).
-
-## Test 5: Controlled Upgrade Preservation
-
-1. Create a test repository in `/workspace/upgrade-check`, customize `~/.bashrc`, and record `git config user.name` / `git config user.email`.
-2. Recreate the container with a newer Soveraign image tag/digest while keeping volumes intact.
-3. **Pass criteria:** `/workspace/upgrade-check`, custom `~/.bashrc`, runtime auth state, conversation history, and post-deployment runtimes in `~/.local` remain intact; runtime Git identity still matches `.env`.
+3. **Pass criteria:** Backup restores cleanly with intact permissions (`1000:1000`), and authorized external Docker builds succeed while the Soveraign container remains `privileged: false` without host `/var/run/docker.sock`.
