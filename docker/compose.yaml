@@ -2,7 +2,7 @@ name: ${COMPOSE_PROJECT_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
 
 services:
   agent:
-    image: ${SOVERAIGN_IMAGE:-ghcr.io/codebeltnet/soveraign:0.1.0}
+    image: ${SOVERAIGN_IMAGE:-docker.io/codebeltnet/soveraign:0.1.0}
     container_name: ${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
     hostname: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
     restart: unless-stopped
