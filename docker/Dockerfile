@@ -29,13 +29,9 @@ ARG STARSHIP_VERSION=1.27.0
 ARG KUBECTL_VERSION=1.37.3
 ARG HELM_VERSION=4.3.2
 
-# Redistributable official agent runtimes (verified native linux/amd64 and linux/arm64)
-# Proprietary runtimes (Claude Code, Google Antigravity CLI) are intentionally excluded
-# from the distributable image and installed post-deployment via soveraign-install-runtime.
-ARG CODEX_VERSION=0.172.0
-ARG OPENCODE_VERSION=1.19.6
-ARG COPILOT_CLI_VERSION=1.0.117
-ARG FREEBUFF_VERSION=0.2.38
+# Official AI agent runtimes are intentionally excluded from the reusable OCI image
+# and provisioned post-deployment into persistent user-controlled locations via
+# soveraign-install-runtime.
 
 ARG AGENT_USER=agent
 ARG AGENT_UID=1000
@@ -89,6 +85,7 @@ RUN apt-get update \
         python3-pip \
         python3-venv \
         ripgrep \
+        sudo \
         tini \
         tmux \
         tree \
@@ -179,16 +176,8 @@ RUN set -eux; \
     tar -xzf /tmp/helm.tar.gz --strip-components=1 -C /usr/local/bin "linux-${TARGETARCH}/helm"; \
     rm -f /tmp/helm.tar.gz /tmp/helm.sha256
 
-# 7. Pre-installed official redistributable agent runtimes
-RUN set -eux; \
-    npm install -g --no-audit --no-fund \
-        "@openai/codex@${CODEX_VERSION}" \
-        "opencode-ai@${OPENCODE_VERSION}" \
-        "@github/copilot@${COPILOT_CLI_VERSION}" \
-        "freebuff@${FREEBUFF_VERSION}"; \
-    npm cache clean --force
-
-# 8. Dedicated non-root runtime user (predictable UID 1000 / GID 1000) and persistent directories
+# 7. Dedicated non-root runtime user (predictable UID 1000 / GID 1000),
+#    passwordless in-container sudo for administrative autonomy, and persistent directories
 RUN set -eux; \
     if id -u ubuntu >/dev/null 2>&1; then \
         userdel -r ubuntu; \
@@ -199,7 +188,10 @@ RUN set -eux; \
     else \
         groupadd --gid "${AGENT_GID}" "${AGENT_USER}"; \
     fi; \
-    useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir "/home/${AGENT_USER}" --shell /bin/bash "${AGENT_USER}"; \
+    useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --groups sudo --create-home --home-dir "/home/${AGENT_USER}" --shell /bin/bash "${AGENT_USER}"; \
+    printf '%s ALL=(ALL) NOPASSWD:ALL\n' "${AGENT_USER}" > "/etc/sudoers.d/${AGENT_USER}"; \
+    chmod 0440 "/etc/sudoers.d/${AGENT_USER}"; \
+    visudo -cf "/etc/sudoers.d/${AGENT_USER}"; \
     mkdir -p \
         "/home/${AGENT_USER}/.local/bin" \
         "/home/${AGENT_USER}/.local/npm-global/bin" \
@@ -211,7 +203,7 @@ RUN set -eux; \
         /etc/soveraign/identity; \
     chown -R "${AGENT_UID}:${AGENT_GID}" "/home/${AGENT_USER}" /workspace
 
-# 9. Entrypoint, post-deployment runtime installer, and default user skeleton
+# 8. Entrypoint, post-deployment runtime installer, and default user skeleton
 COPY docker/entrypoint.sh /usr/local/bin/soveraign-entrypoint
 COPY docker/scripts/soveraign-install-runtime /usr/local/bin/soveraign-install-runtime
 COPY docker/skel /etc/soveraign/skel
