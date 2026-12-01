@@ -59,9 +59,12 @@ Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately ru
    - **Codex:** `codex login --device-auth` (then verify `codex login status`), or the in-container loopback callback relay if device-code sign-in is disabled by workspace policy.
    - **Claude Code:** `claude auth login` (copy URL -> authorize in workstation browser -> paste authorization code; verify `claude auth status --text`), or `claude setup-token` where preferred.
    - **Antigravity:** Run `agy` interactively (copy URL -> authorize in workstation browser -> paste authorization code at the prompt).
-4. Execute a small, real read-only engineering task (for example, summarizing a repository in `/workspace`) for each chosen runtime.
-5. Verify runtime updates work independently (`soveraign-install-runtime update <runtime>`).
-6. **Pass criteria:** Each selected official runtime installs and updates cleanly on the native architecture, authenticates natively without exposing container ports, persists credentials cleanly in the headless container (without requiring a desktop keyring daemon), and completes a representative task with proper terminal rendering (UTF-8, colors, interactive input).
+4. Execute a small, real read-only engineering task (for example, summarizing a repository in `/workspace`) for each chosen runtime, and verify identity-first attribution in a scratch repository:
+   - Confirm the configured synth Git identity (`git config user.name` / `git config user.email`) is used for commits.
+   - Confirm no automatic vendor `Co-Authored-By` trailers, promotional footers (`Generated with ...`), or AI session URLs are appended.
+   - When authenticating OpenAI Codex with a ChatGPT account, verify that Codex commit attribution is disabled in your ChatGPT/Codex account settings (see [docs/runtimes.md](runtimes.md)).
+5. Verify runtime updates work independently (`soveraign-install-runtime update <runtime>`) and reconcile attribution settings idempotently without overwriting existing user configuration.
+6. **Pass criteria:** Each selected official runtime installs and updates cleanly on the native architecture, authenticates natively without exposing container ports, persists credentials and identity-first attribution settings cleanly in the headless container (without requiring a desktop keyring daemon), and completes a representative task with proper terminal rendering (UTF-8, colors, interactive input).
 
 ## Test 4: Persistence Across Container Replacement vs. Non-Persistent System Layer
 

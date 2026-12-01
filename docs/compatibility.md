@@ -30,7 +30,7 @@ The following interfaces constitute Soveraign's public compatibility surface. In
 
 | Path | Ownership | Purpose | Persistence Scope |
 |---|---|---|---|
-| `/home/agent` | `1000:1000` | Agent home directory, runtime auth, conversation history, skills, MCP config, shell customizations | Instance-scoped persistent volume (`<instance>_soveraign_home`) |
+| `/home/agent` | `1000:1000` | Agent home directory, runtime auth, runtime attribution configs & global instruction files, conversation history, skills, MCP config, shell customizations | Instance-scoped persistent volume (`<instance>_soveraign_home`) |
 | `/home/agent/.local/bin` | `1000:1000` | User-installed native binaries (including `claude`, `agy`, `copilot`) | Persists across container replacement |
 | `/home/agent/.local/npm-global` | `1000:1000` | User-level global npm packages (`NPM_CONFIG_PREFIX`, including `codex`, `opencode`, `freebuff`) | Persists across container replacement |
 | `/home/agent/.agent/skills` | `1000:1000` | Agent Skills directory | Persists across container replacement |
@@ -62,7 +62,7 @@ Skeleton defaults in `/etc/soveraign/skel` (`.bashrc`, `.bash_profile`, `.tmux.c
 ### 2.4 Operational Commands
 
 - `/usr/local/bin/soveraign-entrypoint` — Non-root startup initializer invoked by `tini` (zero vendor downloads or network calls).
-- `/usr/local/bin/soveraign-install-runtime <list|codex|claude|antigravity|opencode|copilot|freebuff|update|all>` — Official post-deployment installer and updater for supported agent runtimes into persistent `~/.local`.
+- `/usr/local/bin/soveraign-install-runtime <list|codex|claude|antigravity|opencode|copilot|freebuff|update|all>` — Official post-deployment installer and updater for supported agent runtimes into persistent `~/.local`, also applying and reconciling identity-first attribution settings and global instructions safely and idempotently under persistent `/home/agent`.
 - `docker/compose.yaml` — Reference instance-scoped Compose deployment definition (`privileged: false`, standard Docker confinement).
 
 ## 3. OCI Image Tagging Policy

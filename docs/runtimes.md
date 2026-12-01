@@ -50,10 +50,43 @@ Operational guarantees:
 - **Native architecture verification:** Rejects unsupported architectures rather than falling back to emulation.
 - **Explicit failure reporting:** Fails with a non-zero exit code and clear diagnostics if an upstream download or package installation fails.
 - **Executable resolution verification:** Verifies that each installed binary resolves on `PATH`, is executable, and resides under persistent `${HOME}` (`/home/agent`).
+- **Identity-first attribution provisioning:** Applies officially supported native attribution settings and concise global attribution instructions into persistent `/home/agent` on install, and reconciles them safely and idempotently on explicit `update` without overwriting existing user configuration.
 - **No mandatory installation:** Installing one runtime never forces installation of others.
 - **No unofficial binaries or wrappers:** Every command invokes the unmodified official upstream distribution channel.
 
-## 3. Provider Authentication, Subscription Ownership, and Delegation
+## 3. Identity-First Attribution Configuration
+
+In accordance with Soveraign's fifth foundational principle — **Attribute the identity, not the intelligence** — `soveraign-install-runtime` configures each installed runtime inside persistent `/home/agent` so that commits and pull requests attribute the accountable human or persistent digital colleague (**synth**) rather than the underlying AI model, provider, or execution harness.
+
+All provisioned attribution settings and global instruction files reside under `/home/agent`, survive container replacement through the instance's persistent home volume (`<instance>_soveraign_home`), never hard-code specific synth identities, and are reconciled safely and idempotently whenever a runtime is installed or explicitly updated (`soveraign-install-runtime update ...`).
+
+### 3.1 Runtime Attribution Matrix
+
+| Runtime | Native Attribution Setting | Global Attribution Instructions | Merge & Preservation Strategy | Transparent Upstream Limitations |
+|---|---|---|---|---|
+| **Anthropic Claude Code** (`claude`) | `~/.claude/settings.json`: `"attribution": { "commit": "", "pr": "", "sessionUrl": false }` | `~/.claude/rules/soveraign-attribution.md` (loaded unconditionally at session start across all repositories; no `paths:` frontmatter) | Safely merges missing keys into `~/.claude/settings.json` via `jq` without overwriting existing keys, `"attribution": false`, or explicit user sub-key overrides. Dedicated modular rule file leaves `~/.claude/CLAUDE.md` untouched. Uses the object form rather than boolean `"attribution": false` so both v2.0.62+ and v2.1.281+ parse it cleanly. | Organization-level `managed-settings.json` or repository `.claude/settings.json` can override user settings by upstream precedence. Soveraign intentionally leaves `includeGitInstructions` at its default so Claude keeps its normal git status context unless the operator chooses otherwise. |
+| **GitHub Copilot CLI** (`copilot`) | `${COPILOT_HOME:-~/.copilot}/settings.json`: `"includeCoAuthoredBy": false` | Managed delimited block in `${COPILOT_HOME:-~/.copilot}/copilot-instructions.md` | Safely sets `"includeCoAuthoredBy": false` in `settings.json` (never in CLI-managed `config.json`) only when neither `includeCoAuthoredBy` nor legacy `include_coauthor` is already explicitly configured. Managed HTML-comment block preserves all surrounding user text in `copilot-instructions.md`. | Repository `.github/copilot/settings.json` or organization policy can override user settings. Copilot CLI does not expose a separate pull-request footer setting; PR attribution suppression relies on global instructions. |
+| **OpenAI Codex CLI** (`codex`) | None in local `config.toml` (verified against `openai/codex` `config.schema.json` and `codex-rs/ext/git-attribution`) | Managed delimited block in `${CODEX_HOME:-~/.codex}/AGENTS.md` | Preserves all user-authored content in `AGENTS.md` and reconciles only the delimited Soveraign block on update. | When authenticated via a ChatGPT/Codex backend account, Codex reads `commit_attribution_enabled` from server-side account settings and — when enabled — injects a developer prompt instructing the model to ignore earlier instructions disabling Codex attribution. Operators authenticating with a ChatGPT account must also disable Codex commit attribution in their ChatGPT/Codex account settings if enabled. Additionally, if the user creates `AGENTS.override.md` in `CODEX_HOME`, Codex loads only `AGENTS.override.md` instead of `AGENTS.md`. |
+| **Google Antigravity CLI** (`agy`) | None natively (Antigravity CLI does not inject vendor `Co-Authored-By` trailers by default) | `~/.gemini/config/rules/soveraign-attribution.md` (modular rule with required `trigger: always_on` YAML frontmatter) | Dedicated modular rule file leaves user-authored `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md`, and other rules untouched. | Subject to Antigravity's 20,000-token aggregate rules budget (the provisioned rule is concise and well under budget). |
+| **OpenCode** (`opencode`) | None natively (verified against `https://opencode.ai/config.json`) | Dedicated file `${XDG_CONFIG_HOME:-~/.config}/opencode/soveraign-attribution.md` registered in `opencode.json` `instructions` array (fallback: managed block in `AGENTS.md` if `opencode.json` is non-strict JSON/JSONC) | Appends the dedicated file path to `opencode.json` `instructions` without duplicating entries, overwriting existing keys, or shadowing OpenCode's `~/.claude/CLAUDE.md` fallback. | OpenCode currently has no native commit/PR attribution configuration flag; suppression relies on global instructions (and optional deterministic workflow validation such as Codebelt Agentic). |
+| **Freebuff** (`freebuff`) | None exposed to end-user CLI (verified against `CodebuffAI/freebuff`; internal `suppressCommitAttribution` is restricted to sponsored runs) | Managed delimited block in existing `~/.AGENTS.md` (or existing `~/.CLAUDE.md` if no `~/.AGENTS.md` exists, avoiding shadowing Freebuff's single-file priority lookup; otherwise creates `~/.AGENTS.md`) | Preserves all surrounding user content and reconciles only the delimited Soveraign block on update. | Freebuff's built-in `run_terminal_command` tool prompt explicitly models a `Co-Authored-By` / `Generated with Codebuff` footer and exposes no user toggle to disable it. Global instructions counteract this at the prompt level; operators should verify commits (or use Codebelt Agentic's `git-visual-commits` skill) when committing with Freebuff. |
+
+### 3.2 Safe Merging, Idempotency, and Preservation Guarantees
+
+- **Existing user settings are preserved:** JSON merges never overwrite unrelated keys, explicit user overrides, or invalid/JSONC user files (if a JSON file cannot be parsed cleanly by `jq`, `soveraign-install-runtime` logs a warning, leaves the file untouched, and still applies global instructions).
+- **Idempotent updates and reconciliation:** Re-running `soveraign-install-runtime <runtime>` or `soveraign-install-runtime update <runtime>` reconciles Soveraign-owned rule files and delimited Markdown blocks (`<!-- soveraign:identity-first-attribution:start -->` ... `<!-- soveraign:identity-first-attribution:end -->`) without duplicating blocks or array entries.
+- **No global Git hook override:** Soveraign deliberately does **not** set `git config --global core.hooksPath` or install a custom Git hook framework. Repository-local hooks (such as Husky, `pre-commit`, or custom `.git/hooks/commit-msg` DCO validators), configured Git author/committer identities, legitimate human/synth co-authorship, licensing notices, and mandatory disclosures remain completely unaffected.
+
+### 3.3 Separation of Responsibilities with Codebelt Agentic
+
+Soveraign and [Codebelt Agentic](https://github.com/codebeltnet/agentic) maintain a clean separation of responsibilities without introducing any mandatory dependency between them:
+
+- **Soveraign owns:** Persistent synth identity (`entrypoint.sh` managed Git identity and instance metadata), native runtime attribution settings, global attribution instructions, and idempotent post-deployment provisioning (`soveraign-install-runtime`). Soveraign operates fully independently without Codebelt Agentic.
+- **Codebelt Agentic owns (optional complement):** Deterministic commit identity selection (`git commit`, `git bot commit`, `git our commit`), pre-commit and post-commit `Co-authored-by` trailer validation (`skills/git-visual-commits` and `scripts/validate-commit-trailers.ps1`), and release-note contributor attribution (`skills/git-remote-release`).
+
+When Codebelt Agentic skills are installed inside a Soveraign instance (for example under `/home/agent/.agent/skills` or runtime-native skill paths), Soveraign's native settings and global instructions complement them directly by suppressing vendor trailers at the runtime layer while deferring workflow validation and release attribution to the skills.
+
+## 4. Provider Authentication, Subscription Ownership, and Delegation
 
 An agent's **operational identity** and its **AI subscription owner** are separate concepts:
 
@@ -109,7 +142,7 @@ Soveraign enforces and documents the following strict boundaries:
 - **No unexpected metered fallback or automatic paid overages:** Do not silently inject metered API keys (such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) into instances intended to operate strictly on fixed subscription limits unless you explicitly intend metered API billing.
 - **No authentication brokers or cross-provider orchestration in v0.1.0:** Keep authentication direct and per-runtime.
 
-## 4. Standards Compatibility (`AGENTS.md`, Agent Skills, MCP)
+## 5. Standards Compatibility (`AGENTS.md`, Agent Skills, MCP)
 
 Soveraign preserves unmodified native behavior for open and runtime-specific standards:
 
@@ -118,7 +151,7 @@ Soveraign preserves unmodified native behavior for open and runtime-specific sta
 - **Model Context Protocol (MCP):** Persistent `/home/agent/.agent/mcp` plus runtime-native MCP configuration stored in `/home/agent`.
 - **Runtime configuration & conversation history:** Stored inside the instance's persistent `/home/agent` volume, surviving container replacement without touching the immutable OCI image.
 
-## 5. Headless Provider Authentication in the Soveraign Container Topology
+## 6. Headless Provider Authentication in the Soveraign Container Topology
 
 By design, Soveraign omits a graphical desktop and web browser and publishes **no container ports** (`docker/compose.yaml` isolates each container inside its own network namespace).
 
@@ -127,7 +160,7 @@ By design, Soveraign omits a graphical desktop and web browser and publishes **n
 
 Perform all initial interactive logins inside the target instance via `docker exec -it <instance> bash` (inside `tmux` as the non-root `agent` user).
 
-### 5.1 OpenAI Codex CLI (`codex`)
+### 6.1 OpenAI Codex CLI (`codex`)
 
 - **Preferred (native headless device authorization — no ports required):**
   1. Ensure device-code sign-in is enabled in your ChatGPT account security settings (or allowed by your workspace policy).
@@ -152,7 +185,7 @@ Perform all initial interactive logins inside the target instance via `docker ex
      ```
   5. Terminal 1 completes login and stores credentials under `/home/agent/.codex/`.
 
-### 5.2 Anthropic Claude Code (`claude`)
+### 6.2 Anthropic Claude Code (`claude`)
 
 - **Preferred (native headless interactive login — no ports required):**
   1. Inside the container, run:
@@ -168,7 +201,7 @@ Perform all initial interactive logins inside the target instance via `docker ex
 - **Optional explicit metered API billing (only when intended):**
   Set `ANTHROPIC_API_KEY` privately in the instance environment (or use `claude auth login --console`).
 
-### 5.3 Google Antigravity CLI (`agy`)
+### 6.3 Google Antigravity CLI (`agy`)
 
 - **Preferred (native headless hosted-callback login — no ports required):**
   1. Inside the container (`tmux`), launch `agy` interactively (do not use `agy -p` before authenticating).
@@ -179,16 +212,16 @@ Perform all initial interactive logins inside the target instance via `docker ex
 - **Headless credential persistence note (awaiting live verification):**
   Soveraign containers run headless without a desktop keyring daemon (`libsecret`/`dbus`). During manual acceptance on the first native ARM64 deployment, verify that `agy` persists its credentials cleanly under `/home/agent` across both subsequent `agy -p` runs and container replacement (`up -d --force-recreate`).
 
-### 5.4 Secondary Runtimes (`opencode`, `copilot`, `freebuff`)
+### 6.4 Secondary Runtimes (`opencode`, `copilot`, `freebuff`)
 
 - **OpenCode (`opencode`):** Configure your chosen authorized provider interactively inside `opencode`.
 - **GitHub Copilot CLI (`copilot`):** Run `copilot` interactively and complete GitHub's native device/login flow against an entitled GitHub Copilot subscription.
 - **Freebuff (`freebuff`):** The npm launcher downloads and SHA-256-verifies its native `linux-x64` or `linux-arm64` binary on first run (requiring outbound HTTPS on first invocation) and persists it under `/home/agent`; authenticate interactively via `freebuff login`.
 
-### 5.5 Verification Status: Automated vs. Manual Acceptance
+### 6.5 Verification Status: Automated vs. Manual Acceptance
 
 | Verification Area | Status | Evidence / Owner |
 |---|---|---|
 | Base image excludes all vendor runtimes and credentials | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`) |
-| `soveraign-install-runtime` install, update, `--version`, primary auth CLI flags (`codex login --help`, `claude auth --help`, `agy --help`), and post-replacement executable execution for all six runtimes | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`, zero credentials / zero inference) |
-| Live interactive provider authentication (`codex login --device-auth`, `claude auth login`, `agy` code-paste), credential persistence without desktop keyring, and live engineering tasks | **Awaiting manual acceptance** | Operator verification on first native ARM64 deployment ([docs/manual-acceptance.md](manual-acceptance.md)) |
+| `soveraign-install-runtime` install, update, `--version`, primary auth CLI flags (`codex login --help`, `claude auth --help`, `agy --help`), identity-first attribution settings & global instructions (safe merge, idempotency, reconciliation, and persistence), Git hook coexistence, and post-replacement execution for all six runtimes | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`, zero credentials / zero inference) |
+| Live interactive provider authentication (`codex login --device-auth`, `claude auth login`, `agy` code-paste), credential persistence without desktop keyring, and live engineering tasks (including live commit/PR attribution checks) | **Awaiting manual acceptance** | Operator verification on first native ARM64 deployment ([docs/manual-acceptance.md](manual-acceptance.md)) |
