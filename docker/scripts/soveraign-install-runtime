@@ -3,10 +3,13 @@ set -euo pipefail
 
 # Official post-deployment installer and updater for supported AI agent runtimes.
 # Installs selected official upstream runtimes strictly into the agent's persistent
-# home directory (~/.local) so installed runtimes and configuration survive
-# container replacement without bundling vendor runtimes in the OCI image.
+# home directory (~/.local) and configures identity-first attribution safely and
+# idempotently under persistent ${HOME} so installed runtimes and configuration
+# survive container replacement without bundling vendor runtimes in the OCI image.
 
 SUPPORTED_RUNTIMES=(codex claude antigravity opencode copilot freebuff)
+ATTRIBUTION_BLOCK_START="<!-- soveraign:identity-first-attribution:start -->"
+ATTRIBUTION_BLOCK_END="<!-- soveraign:identity-first-attribution:end -->"
 
 usage() {
     cat <<'EOF'
@@ -28,6 +31,9 @@ Notes:
   - Run as the non-root 'agent' user (do not invoke with sudo).
   - Runtimes are installed independently from official upstream channels into
     persistent user-controlled directories under ~/.local.
+  - Installing or updating a runtime safely applies and reconciles Soveraign's
+    identity-first attribution defaults in persistent ${HOME} without
+    overwriting existing user settings or modifying Git hook configuration.
   - Re-running a runtime name or 'update' updates it from its official channel.
   - Soveraign never bundles, modifies, proxies, or pre-authenticates runtimes.
 EOF
@@ -122,6 +128,307 @@ verify_installed() {
     esac
 }
 
+attribution_policy_body() {
+    cat <<'EOF'
+## Soveraign Identity-First Attribution
+
+**Principle:** Attribute the identity, not the intelligence.
+
+- Preserve the configured Git author and committer identity for this digital colleague (synth), as well as any active repository or workflow skill identity selection (for example, `git commit`, `git bot commit`, or `git our commit`).
+- Do not add automatic vendor, model, provider, or harness attribution to Git commits or pull requests — including vendor `Co-Authored-By` trailers (such as Claude, Codex, Copilot, OpenCode, Freebuff/Codebuff, or Antigravity/Gemini), promotional footers (such as `Generated with ...`), or AI session URLs.
+- Preserve legitimate human and independently identifiable synth co-authorship when explicitly requested or required by repository policy, and honor any active commit-workflow skill or trailer validation checks when present.
+- Preserve mandatory disclosures, licensing notices, Developer Certificate of Origin (`Signed-off-by`) sign-offs, and repository-specific contribution requirements.
+EOF
+}
+
+attribution_managed_block() {
+    printf '%s\n' "${ATTRIBUTION_BLOCK_START}"
+    attribution_policy_body
+    printf '%s\n' "${ATTRIBUTION_BLOCK_END}"
+}
+
+write_file_if_changed() {
+    local target="$1"
+    local tmp_file="$2"
+
+    if [[ -f "${target}" ]] && cmp -s "${tmp_file}" "${target}"; then
+        rm -f "${tmp_file}"
+        return 0
+    fi
+
+    if [[ -f "${target}" ]]; then
+        chmod --reference="${target}" "${tmp_file}" 2>/dev/null || true
+    fi
+    mv -f "${tmp_file}" "${target}"
+}
+
+write_managed_file() {
+    local target="$1"
+    local content="$2"
+    local dir tmp_file
+
+    dir="$(dirname "${target}")"
+    mkdir -p "${dir}"
+    tmp_file="$(mktemp "${dir}/.soveraign.tmp.XXXXXX")"
+    printf '%s\n' "${content}" > "${tmp_file}"
+    write_file_if_changed "${target}" "${tmp_file}"
+}
+
+upsert_managed_markdown_block() {
+    local target="$1"
+    local dir block tmp_file counts start_count end_count start_line end_line total_lines
+
+    dir="$(dirname "${target}")"
+    mkdir -p "${dir}"
+    block="$(attribution_managed_block)"
+    tmp_file="$(mktemp "${dir}/.soveraign.tmp.XXXXXX")"
+
+    if [[ ! -f "${target}" ]]; then
+        printf '%s\n' "${block}" > "${tmp_file}"
+        write_file_if_changed "${target}" "${tmp_file}"
+        return 0
+    fi
+
+    counts="$(awk -v s="${ATTRIBUTION_BLOCK_START}" -v e="${ATTRIBUTION_BLOCK_END}" '
+        $0 == s { sc++; if (!sl) sl = NR }
+        $0 == e { ec++; if (!el) el = NR }
+        END { printf "%d %d %d %d %d\n", sc+0, ec+0, sl+0, el+0, NR+0 }
+    ' "${target}")"
+    read -r start_count end_count start_line end_line total_lines <<< "${counts}"
+
+    if [[ "${start_count}" -eq 0 && "${end_count}" -eq 0 ]]; then
+        cat "${target}" > "${tmp_file}"
+        if [[ -s "${target}" ]]; then
+            if [[ "$(tail -c 1 "${target}" | wc -l)" -eq 0 ]]; then
+                printf '\n' >> "${tmp_file}"
+            fi
+            printf '\n' >> "${tmp_file}"
+        fi
+        printf '%s\n' "${block}" >> "${tmp_file}"
+        write_file_if_changed "${target}" "${tmp_file}"
+        return 0
+    fi
+
+    if [[ "${start_count}" -eq 1 && "${end_count}" -eq 1 && "${start_line}" -lt "${end_line}" ]]; then
+        if [[ "${start_line}" -gt 1 ]]; then
+            sed -n "1,$((start_line - 1))p" "${target}" > "${tmp_file}"
+        else
+            : > "${tmp_file}"
+        fi
+        printf '%s\n' "${block}" >> "${tmp_file}"
+        if [[ "${end_line}" -lt "${total_lines}" ]]; then
+            sed -n "$((end_line + 1)),\$p" "${target}" >> "${tmp_file}"
+        fi
+        write_file_if_changed "${target}" "${tmp_file}"
+        return 0
+    fi
+
+    rm -f "${tmp_file}"
+    echo "WARNING: Skipping attribution block update for '${target}' because existing Soveraign block markers are malformed; file left untouched." >&2
+    return 0
+}
+
+merge_json_settings() {
+    local target="$1"
+    local jq_filter="$2"
+    shift 2
+    local dir tmp_file
+
+    dir="$(dirname "${target}")"
+    mkdir -p "${dir}"
+    tmp_file="$(mktemp "${dir}/.soveraign.tmp.XXXXXX")"
+
+    if [[ -f "${target}" ]]; then
+        if ! jq "$@" "${jq_filter}" "${target}" > "${tmp_file}" 2>/dev/null; then
+            rm -f "${tmp_file}"
+            return 1
+        fi
+    else
+        if ! jq "$@" "${jq_filter}" <<< '{}' > "${tmp_file}" 2>/dev/null; then
+            rm -f "${tmp_file}"
+            return 1
+        fi
+    fi
+
+    write_file_if_changed "${target}" "${tmp_file}"
+    return 0
+}
+
+configure_claude_attribution() {
+    local claude_dir="${HOME}/.claude"
+    local settings_file="${claude_dir}/settings.json"
+    local rule_file="${claude_dir}/rules/soveraign-attribution.md"
+    local jq_filter
+
+    # Official Claude Code settings reference (https://code.claude.com/docs/en/settings-reference.md):
+    # Setting attribution.commit="", attribution.pr="", and attribution.sessionUrl=false disables
+    # automatic commit trailers, PR footers, and claude.ai session links across both v2.0.62+ and
+    # v2.1.281+ without breaking older versions that reject boolean "attribution": false.
+    jq_filter='
+        if type != "object" then
+            error("root must be a JSON object")
+        elif (.attribution | type) == "boolean" then
+            .
+        elif has("attribution") and (.attribution | type) != "object" then
+            error("existing attribution value is not an object or boolean")
+        else
+            .attribution = ((.attribution // {}) |
+                (if has("commit") then . else . + {commit: ""} end) |
+                (if has("pr") then . else . + {pr: ""} end) |
+                (if has("sessionUrl") then . else . + {sessionUrl: false} end)
+            )
+        end
+    '
+
+    if merge_json_settings "${settings_file}" "${jq_filter}"; then
+        echo "Configured identity-first attribution for 'claude' in ${settings_file}"
+    else
+        echo "WARNING: Could not merge native attribution settings into '${settings_file}' (invalid or non-object JSON); leaving existing file untouched." >&2
+    fi
+
+    # Modular global rule without paths: frontmatter loads unconditionally at session start
+    # across all repositories without modifying user-authored ~/.claude/CLAUDE.md.
+    write_managed_file "${rule_file}" "$(attribution_managed_block)"
+    echo "Configured global attribution rule for 'claude' in ${rule_file}"
+}
+
+configure_copilot_attribution() {
+    local copilot_dir="${COPILOT_HOME:-${HOME}/.copilot}"
+    local settings_file="${copilot_dir}/settings.json"
+    local instructions_file="${copilot_dir}/copilot-instructions.md"
+    local jq_filter
+
+    # Official GitHub Copilot CLI configuration ('copilot help config'):
+    # User settings live in $COPILOT_HOME/settings.json (not CLI-managed config.json);
+    # includeCoAuthoredBy: false disables automatic Co-authored-by trailers for the agent and subagents.
+    jq_filter='
+        if type != "object" then
+            error("root must be a JSON object")
+        elif has("includeCoAuthoredBy") or has("include_coauthor") then
+            .
+        else
+            . + {includeCoAuthoredBy: false}
+        end
+    '
+
+    if merge_json_settings "${settings_file}" "${jq_filter}"; then
+        echo "Configured identity-first attribution for 'copilot' in ${settings_file}"
+    else
+        echo "WARNING: Could not merge native attribution settings into '${settings_file}' (invalid or non-object JSON); leaving existing file untouched." >&2
+    fi
+
+    upsert_managed_markdown_block "${instructions_file}"
+    echo "Configured global attribution instructions for 'copilot' in ${instructions_file}"
+}
+
+configure_codex_attribution() {
+    local codex_dir="${CODEX_HOME:-${HOME}/.codex}"
+    local agents_file="${codex_dir}/AGENTS.md"
+    local override_file="${codex_dir}/AGENTS.override.md"
+
+    # OpenAI Codex CLI does not currently expose a local attribution setting in config.toml.
+    # Global instructions are maintained in $CODEX_HOME/AGENTS.md.
+    upsert_managed_markdown_block "${agents_file}"
+    echo "Configured global attribution instructions for 'codex' in ${agents_file}"
+
+    if [[ -s "${override_file}" ]]; then
+        echo "NOTE: '${override_file}' exists; Codex reads AGENTS.override.md instead of AGENTS.md. Ensure your override preserves Soveraign identity-first attribution."
+    fi
+}
+
+configure_antigravity_attribution() {
+    local rule_file="${HOME}/.gemini/config/rules/soveraign-attribution.md"
+    local rule_content
+
+    # Official Antigravity rules documentation (https://antigravity.google/docs/rules.md):
+    # Modular global rules under ~/.gemini/config/rules/*.md require YAML frontmatter with
+    # trigger: always_on and leave user-authored ~/.gemini/AGENTS.md and GEMINI.md untouched.
+    rule_content="$(cat <<EOF
+---
+trigger: always_on
+description: "Soveraign identity-first attribution policy"
+---
+
+$(attribution_managed_block)
+EOF
+)"
+    write_managed_file "${rule_file}" "${rule_content}"
+    echo "Configured global attribution rule for 'antigravity' in ${rule_file}"
+}
+
+configure_opencode_attribution() {
+    local config_root="${XDG_CONFIG_HOME:-${HOME}/.config}"
+    local opencode_dir="${config_root}/opencode"
+    local rule_file="${opencode_dir}/soveraign-attribution.md"
+    local config_file="${opencode_dir}/opencode.json"
+    local agents_file="${opencode_dir}/AGENTS.md"
+    local jq_filter
+
+    # Official OpenCode configuration (https://opencode.ai/config.json, https://opencode.ai/docs/instructions/):
+    # OpenCode has no native attribution flag. Registering a dedicated instruction file in
+    # opencode.json's instructions array avoids shadowing ~/.claude/CLAUDE.md fallback.
+    write_managed_file "${rule_file}" "$(attribution_managed_block)"
+
+    jq_filter='
+        if type != "object" then
+            error("root must be a JSON object")
+        elif has("instructions") and (.instructions | type) != "array" then
+            error("existing instructions value is not an array")
+        else
+            (if has("$schema") then . else {"$schema": "https://opencode.ai/config.json"} + . end) |
+            .instructions = ((.instructions // []) | if any(. == $path) then . else . + [$path] end)
+        end
+    '
+
+    if merge_json_settings "${config_file}" "${jq_filter}" --arg path "${rule_file}"; then
+        echo "Configured global attribution instructions for 'opencode' in ${config_file} -> ${rule_file}"
+    else
+        echo "WARNING: Could not merge 'instructions' into '${config_file}' (invalid JSON, JSONC comments, or non-array instructions); leaving existing file untouched and falling back to ${agents_file}." >&2
+        upsert_managed_markdown_block "${agents_file}"
+        echo "Configured global attribution instructions for 'opencode' in ${agents_file}"
+    fi
+}
+
+resolve_freebuff_instructions_file() {
+    local match
+    # Freebuff loads a single user knowledge file from ${HOME} with case-insensitive priority:
+    # ~/.AGENTS.md first, falling back to ~/.CLAUDE.md only when ~/.AGENTS.md is absent.
+    # Reuse an existing ~/.CLAUDE.md if present and no ~/.AGENTS.md exists so we never shadow it.
+    match="$(find "${HOME}" -maxdepth 1 -type f -iname '.agents.md' -print -quit 2>/dev/null || true)"
+    if [[ -n "${match}" ]]; then
+        printf '%s\n' "${match}"
+        return 0
+    fi
+
+    match="$(find "${HOME}" -maxdepth 1 -type f -iname '.claude.md' -print -quit 2>/dev/null || true)"
+    if [[ -n "${match}" ]]; then
+        printf '%s\n' "${match}"
+        return 0
+    fi
+
+    printf '%s\n' "${HOME}/.AGENTS.md"
+}
+
+configure_freebuff_attribution() {
+    local instructions_file
+    instructions_file="$(resolve_freebuff_instructions_file)"
+    upsert_managed_markdown_block "${instructions_file}"
+    echo "Configured global attribution instructions for 'freebuff' in ${instructions_file}"
+}
+
+configure_runtime_attribution() {
+    local runtime="$1"
+    case "${runtime}" in
+        codex)       configure_codex_attribution ;;
+        claude)      configure_claude_attribution ;;
+        antigravity) configure_antigravity_attribution ;;
+        opencode)    configure_opencode_attribution ;;
+        copilot)     configure_copilot_attribution ;;
+        freebuff)    configure_freebuff_attribution ;;
+        *)           return 1 ;;
+    esac
+}
+
 install_npm_runtime() {
     local runtime="$1"
     local pkg="$2"
@@ -137,6 +444,7 @@ install_npm_runtime() {
 
 install_codex() {
     install_npm_runtime "codex" "@openai/codex" "codex"
+    configure_runtime_attribution "codex"
     echo "Run 'codex login --device-auth' (recommended in headless containers) or 'codex login' to authenticate."
 }
 
@@ -147,6 +455,7 @@ install_claude() {
         exit 1
     fi
     verify_installed "claude" "claude"
+    configure_runtime_attribution "claude"
     echo "Run 'claude auth login' (or 'claude') to authenticate using an authorized Anthropic account."
 }
 
@@ -165,11 +474,13 @@ install_antigravity() {
         fi
     fi
     verify_installed "antigravity" "agy"
+    configure_runtime_attribution "antigravity"
     echo "Run 'agy' interactively inside tmux to authenticate using an authorized Google account."
 }
 
 install_opencode() {
     install_npm_runtime "opencode" "@opencode/cli" "opencode"
+    configure_runtime_attribution "opencode"
     echo "Run 'opencode' to configure an authorized provider."
 }
 
@@ -180,11 +491,13 @@ install_copilot() {
         exit 1
     fi
     verify_installed "copilot" "copilot"
+    configure_runtime_attribution "copilot"
     echo "Run 'copilot' to authenticate using an authorized GitHub Copilot entitlement."
 }
 
 install_freebuff() {
     install_npm_runtime "freebuff" "freebuff" "freebuff"
+    configure_runtime_attribution "freebuff"
     echo "Run 'freebuff' interactively to complete first-run native binary verification and sign-in."
 }
 
@@ -251,35 +564,41 @@ update_runtimes() {
     done
 }
 
-if [[ $# -eq 0 ]]; then
-    usage
-    exit 0
-fi
-
-case "${1}" in
-    -h|--help|help)
+main() {
+    if [[ $# -eq 0 ]]; then
         usage
-        ;;
-    list)
-        list_runtimes
-        ;;
-    update)
-        update_runtimes "$@"
-        ;;
-    all)
-        ensure_non_root
-        ensure_native_arch
-        ensure_persistent_dirs
-        for rt in "${SUPPORTED_RUNTIMES[@]}"; do
-            install_one "${rt}"
-        done
-        ;;
-    *)
-        ensure_non_root
-        ensure_native_arch
-        ensure_persistent_dirs
-        for target in "$@"; do
-            install_one "${target}"
-        done
-        ;;
-esac
+        exit 0
+    fi
+
+    case "${1}" in
+        -h|--help|help)
+            usage
+            ;;
+        list)
+            list_runtimes
+            ;;
+        update)
+            update_runtimes "$@"
+            ;;
+        all)
+            ensure_non_root
+            ensure_native_arch
+            ensure_persistent_dirs
+            for rt in "${SUPPORTED_RUNTIMES[@]}"; do
+                install_one "${rt}"
+            done
+            ;;
+        *)
+            ensure_non_root
+            ensure_native_arch
+            ensure_persistent_dirs
+            for target in "$@"; do
+                install_one "${target}"
+            done
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
