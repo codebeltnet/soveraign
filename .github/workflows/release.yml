@@ -73,6 +73,7 @@ jobs:
       repository: ghcr.io/codebeltnet/soveraign
       version: ${{ needs.validate.outputs.version }}
       push-by-digest: true
+      runtime-smoke-targets: 'codex,claude,antigravity,opencode,copilot,freebuff'
 
   assemble-and-draft-release:
     name: Assemble multi-arch OCI manifest, attest, and draft release

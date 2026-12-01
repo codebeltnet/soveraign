@@ -18,6 +18,11 @@ on:
         type: boolean
         required: false
         default: false
+      runtime-smoke-targets:
+        description: Comma-separated official runtime targets to verify natively (or 'none' to skip)
+        type: string
+        required: false
+        default: 'codex,claude,antigravity,opencode,copilot,freebuff'
 
 permissions:
   contents: read
@@ -94,12 +99,26 @@ jobs:
         env:
           TARGET_ARCH: ${{ matrix.arch.architecture }}
           IMAGE_TAG: ${{ steps.build.outputs.image-tag }}
+          RUNTIME_SMOKE_TARGETS: ${{ inputs.runtime-smoke-targets }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          ./scripts/Test-SoveraignContainer.ps1 `
-            -ImageTag $env:IMAGE_TAG `
-            -ExpectedArch $env:TARGET_ARCH
+          $smokeParams = @{
+            ImageTag     = $env:IMAGE_TAG
+            ExpectedArch = $env:TARGET_ARCH
+          }
+          $rawTargets = if ($null -ne $env:RUNTIME_SMOKE_TARGETS) { $env:RUNTIME_SMOKE_TARGETS.Trim() } else { '' }
+          if ($rawTargets -ieq 'none') {
+            $smokeParams.SkipRuntimeInstall = $true
+          }
+          elseif ($rawTargets -ne '') {
+            $smokeParams.RuntimeSmokeTargets = @(
+              $rawTargets.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries) |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -ne '' }
+            )
+          }
+          ./scripts/Test-SoveraignContainer.ps1 @smokeParams
 
       - name: Generate SPDX JSON SBOM for verified architecture image
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4

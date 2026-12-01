@@ -4,6 +4,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runtime_smoke_targets:
+        description: Comma-separated official runtime smoke targets (e.g. codex,claude,antigravity or all six)
+        type: string
+        required: false
+        default: 'codex,claude,antigravity,opencode,copilot,freebuff'
 
 permissions:
   contents: read
@@ -67,6 +73,7 @@ jobs:
     uses: ./.github/workflows/container.yml
     with:
       push-by-digest: false
+      runtime-smoke-targets: ${{ inputs.runtime_smoke_targets || 'codex,claude,antigravity,opencode,copilot,freebuff' }}
 
   quality-gate:
     name: Required quality gate
