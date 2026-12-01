@@ -89,7 +89,7 @@ Earlier experimental drafts of `docker/compose.yaml` hardcoded `name: soveraign`
 If you have an existing experimental deployment and want to adopt instance-scoped naming (for example, `SOVERAIGN_INSTANCE_NAME=dev-01`), either:
 
 1. **Preserve existing volumes temporarily** by setting `COMPOSE_PROJECT_NAME=soveraign` in your private `.env` file, **or**
-2. **Migrate cleanly to instance-scoped volumes** by stopping the old container, archiving `soveraign_soveraign_home` and `soveraign_soveraign_workspace` using the backup command below, starting the new instance once to initialize `<instance>_soveraign_home` / `<instance>_soveraign_workspace`, stopping it, and restoring the archive into the new instance-scoped volumes.
+2. **Migrate cleanly to instance-scoped volumes** by stopping the old container, archiving `soveraign_soveraign_home` and `soveraign_soveraign_workspace` using the backup procedure below, and restoring that archive into the new instance's clean, explicitly emptied volumes using the restore procedure in Section 6 before starting the new instance.
 
 ## 4. Ownership and Permissions
 
@@ -107,17 +107,46 @@ The container user is `agent` (`1000:1000`) with passwordless `sudo`:
 
 Operator sovereignty is enforced from the host using standard Docker and OS controls rather than a custom control plane. The agent has **no authority** to disable host lifecycle controls or expand its own infrastructure grants.
 
-Always pass the instance's `--env-file` (or `-p <instance>`) so commands target the intended instance:
+Always pass the instance's `--env-file` (for example, `ENV_FILE=".env.example-agent-01"`) consistently so every Compose command targets the intended project and container:
 
 | Control | Host Command | Effect |
 |---|---|---|
-| **Pause** (freeze all processes immediately) | `docker compose -f docker/compose.yaml --env-file .env pause` | Freezes CPU execution via cgroups without terminating processes; useful for immediate inspection. |
-| **Resume** | `docker compose -f docker/compose.yaml --env-file .env unpause` | Resumes frozen processes. |
-| **Graceful stop** | `docker compose -f docker/compose.yaml --env-file .env stop` | Sends `SIGTERM` via `tini` so processes flush state and shut down cleanly; preserves container layer and volumes. |
-| **Emergency kill switch** | `docker compose -f docker/compose.yaml --env-file .env kill` (or `docker kill <instance>`) | Sends `SIGKILL` immediately to terminate runaway execution without waiting for cooperation. |
-| **Restart** | `docker compose -f docker/compose.yaml --env-file .env restart` | Restarts container; terminates live processes while preserving writable layer and volumes. |
-| **Replace / clean reset** | `docker compose -f docker/compose.yaml --env-file .env up -d --force-recreate` | Discards the container writable layer and creates a fresh container attached to the same persistent volumes. |
-| **Network isolation (immediate)** | `docker network disconnect <instance>_default <instance>` | Cuts all container network egress/ingress immediately while leaving the container inspectable. Reconnect with `docker network connect` or enforce tighter host firewall (`nftables`/`ufw`) rules. |
+| **Pause** (freeze all processes immediately) | `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" pause` | Freezes CPU execution via cgroups without terminating processes; useful for immediate inspection. |
+| **Resume** | `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" unpause` | Resumes frozen processes. |
+| **Graceful stop** | `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" stop` | Sends `SIGTERM` via PID 1 `tini` so processes flush state and shut down cleanly; marks the container stopped so `restart: unless-stopped` will not restart it. Preserves container layer and volumes. |
+| **Emergency kill switch** | `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" kill` | Sends `SIGKILL` immediately to terminate runaway execution without waiting for cooperation. See restart-policy confirmation below. |
+| **Restart** | `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" restart` | Restarts container; terminates live processes while preserving writable layer and volumes. |
+| **Replace / clean reset** | `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" up -d --force-recreate` | Discards the container writable layer and creates a fresh container attached to the same persistent volumes. |
+| **Network isolation (immediate)** | Disconnect **every** attached Docker network (see below) | Cuts container network egress/ingress while leaving the container inspectable. Reconnect explicitly or enforce tighter host firewall (`nftables`/`ufw`) rules. |
+
+### Emergency Termination and `restart: unless-stopped`
+
+`docker/compose.yaml` sets `restart: unless-stopped` so idle instances return cleanly after a host reboot, while relying solely on the image's `/usr/bin/tini` entrypoint as PID 1 (no redundant Compose `init: true`).
+
+- Running `docker compose ... kill` (default `SIGKILL`) terminates all container processes immediately and marks the container manually stopped in Docker Engine so `unless-stopped` does not immediately restart it.
+- However, sending a non-default signal (`kill -s ...`), an abnormal in-container process exit, or a host/daemon restart can interact differently with restart policies if the container was not explicitly stopped or removed.
+- Always **confirm the instance remains stopped** after an emergency kill:
+  ```bash
+  CONTAINER="$(docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" ps -aq)"
+  docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" ps -a
+  docker inspect -f '{{.Name}} status={{.State.Status}} restarting={{.State.Restarting}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' "${CONTAINER}"
+  ```
+  Verify `status=exited` and `restarting=false`. If you want guaranteed non-restart across host/daemon reboots while preserving all persistent volumes, follow up with `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" stop` or `docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" down` (without `--volumes`).
+
+### Complete Network Isolation Across All Attached Networks
+
+Disconnecting only `<project>_default` does **not** isolate a container if Compose overrides or manual commands attached additional Docker networks (for example, an external Docker build-engine network or secondary bridge network).
+
+To isolate a container completely, enumerate and disconnect **every** attached network, then verify no networks remain:
+
+```bash
+CONTAINER="$(docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" ps -aq)"
+for net in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "${CONTAINER}"); do
+  docker network disconnect "${net}" "${CONTAINER}"
+done
+# Confirm complete isolation (must print {})
+docker inspect -f '{{json .NetworkSettings.Networks}}' "${CONTAINER}"
+```
 
 > [!WARNING]
 > **External side effects are irreversible by local snapshots:** Pausing, killing, or restoring a local volume snapshot stops further actions and restores local files, but **cannot undo actions already performed against external services** (pushed Git commits, opened PRs, sent emails, API mutations, or cloud infrastructure changes). Enforce least-privilege external grants and branch protection accordingly.
@@ -126,48 +155,67 @@ Always pass the instance's `--env-file` (or `-p <instance>`) so commands target 
 
 Soveraign is deliberately **file first**:
 
-- **Primary storage:** Local persistent Docker volumes (`<instance>_soveraign_home`, `<instance>_soveraign_workspace`).
+- **Primary storage:** Local persistent Docker volumes (`<project>_soveraign_home`, `<project>_soveraign_workspace`).
 - **No mandatory external storage infrastructure:** No database, distributed filesystem, storage abstraction framework, or mandatory synchronization daemon is required.
 - **Optional remote backups:** Operators may copy encrypted backup archives to a privately controlled NAS over VPN, inexpensive cloud object storage, or other operator-controlled destinations. Remote backup targets are **strictly optional** — an agent instance must remain fully operational whenever remote backup infrastructure is offline or unreachable.
 
-Stop the instance before backing up so SQLite session stores, Git repositories, and runtime state files are filesystem-consistent.
+Always derive the effective Compose project name directly from the instance's `--env-file` so every `docker compose` and `docker run` volume command targets the exact same project (even when `COMPOSE_PROJECT_NAME` overrides `SOVERAIGN_INSTANCE_NAME`). Stop the instance before backing up so SQLite session stores, Git repositories, and runtime state files are filesystem-consistent.
 
 ### Backup (Instance-Scoped Named Volumes)
 
 ```bash
-INSTANCE="example-agent-01"   # Must match SOVERAIGN_INSTANCE_NAME / COMPOSE_PROJECT_NAME
+ENV_FILE=".env"   # Set to the target instance's env file (e.g., .env.example-agent-01)
+PROJECT="$(docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" config --format json | jq -r '.name')"
 
-docker compose -f docker/compose.yaml --env-file .env stop
+docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" stop
 docker run --rm \
-  -v "${INSTANCE}_soveraign_home:/source/home:ro" \
-  -v "${INSTANCE}_soveraign_workspace:/source/workspace:ro" \
+  -v "${PROJECT}_soveraign_home:/source/home:ro" \
+  -v "${PROJECT}_soveraign_workspace:/source/workspace:ro" \
   -v "$PWD/backups:/backup" \
   ubuntu:26.04 \
-  tar -czf "/backup/${INSTANCE}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /source home workspace
-docker compose -f docker/compose.yaml --env-file .env start
+  tar --numeric-owner -czpf "/backup/${PROJECT}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /source home workspace
+docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" start
 ```
 
 > [!CAUTION]
 > **Protect backup archives as secrets:** `/home/agent` contains OAuth refresh tokens, API credentials, SSH private keys, and conversation transcripts. Encrypt archives at rest (for example with `age`, `gpg`, or encrypted backup tooling such as `restic`/`borg`) before storing or copying them off-host.
 
-### Restore and Recoverability Verification
+### Restore Into New or Explicitly Emptied Volumes
+
+Never extract a backup archive on top of populated volumes: overlaying files onto existing volumes leaves deleted files, stale lockfiles, old tokens, and orphaned Git refs behind. Always restore into either:
+
+1. **A brand-new instance** (recommended for recovery drills and migrations — point `ENV_FILE` to a new `.env` with an unused `SOVERAIGN_INSTANCE_NAME`), **or**
+2. **Explicitly removed/emptied target volumes** for an existing instance (`down --volumes` removes the instance's current volumes before recreating them cleanly).
 
 ```bash
-INSTANCE="example-agent-01"
+ENV_FILE=".env"   # Target instance env file (new instance or existing instance being replaced)
+ARCHIVE="<archive>.tar.gz"
+PROJECT="$(docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" config --format json | jq -r '.name')"
 
-docker compose -f docker/compose.yaml --env-file .env down
-docker volume create "${INSTANCE}_soveraign_home"
-docker volume create "${INSTANCE}_soveraign_workspace"
+# 1. Stop/remove the target container and its existing volumes (DESTRUCTIVE for existing instances)
+docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" down --volumes
+
+# 2. Pre-create Compose-managed volumes with exact Compose metadata without starting the container
+docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" create
+
+# 3. Explicitly empty target volumes (removing any image-seeded skeleton files) and extract cleanly
 docker run --rm \
-  -v "${INSTANCE}_soveraign_home:/target/home" \
-  -v "${INSTANCE}_soveraign_workspace:/target/workspace" \
+  -v "${PROJECT}_soveraign_home:/target/home" \
+  -v "${PROJECT}_soveraign_workspace:/target/workspace" \
   -v "$PWD/backups:/backup:ro" \
   ubuntu:26.04 \
-  tar -xzf "/backup/<archive>.tar.gz" -C /target
-docker compose -f docker/compose.yaml --env-file .env up -d
+  sh -eu -c '
+    find /target/home -mindepth 1 -delete
+    find /target/workspace -mindepth 1 -delete
+    tar --numeric-owner -xzpf "/backup/'"${ARCHIVE}"'" -C /target
+    chown 1000:1000 /target/home /target/workspace
+  '
+
+# 4. Start the restored instance
+docker compose -f docker/compose.yaml --env-file "${ENV_FILE}" up -d
 ```
 
-Periodically verify recoverability by validating archive checksums/listings (`tar -tzf`) and performing a test restore into a scratch instance name (`test-restore-01`) so you know backups are intact before an incident occurs.
+Periodically verify recoverability by validating archive checksums/listings (`tar -tzf`) and performing a test restore into a scratch instance env file (e.g., `SOVERAIGN_INSTANCE_NAME=test-restore-01`) so you know backups are intact before an incident occurs.
 
 ## 7. Controlled Image Upgrades
 

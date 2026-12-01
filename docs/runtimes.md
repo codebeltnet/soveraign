@@ -4,16 +4,19 @@ Soveraign separates the distribution of the reusable engineering environment fro
 
 ## 1. Supported Official Runtimes
 
-All six supported runtimes are verified for native `linux/amd64` and `linux/arm64` support and installed independently via `soveraign-install-runtime`:
+All six supported official runtimes install independently via `soveraign-install-runtime` into persistent directories under `/home/agent/.local`. Our primary operational runtimes are **Codex**, **Claude Code**, and **Antigravity**.
 
-| Runtime | Command | Official Upstream Channel | License / Redistribution Notes | Persistent Install Location | Native `amd64` & `arm64` |
-|---|---|---|---|---|---|
-| **OpenAI Codex CLI** | `codex` | `npm:@openai/codex` ([github.com/openai/codex](https://github.com/openai/codex)) | Apache-2.0 (CLI source); model usage governed by OpenAI terms | `~/.local/npm-global/bin/codex` | Yes |
-| **Anthropic Claude Code** | `claude` | Official native installer (`https://claude.ai/install.sh`); npm package `@anthropic-ai/claude-code` is deprecated upstream | Proprietary (All Rights Reserved; Anthropic Consumer / Commercial Terms) | `~/.local/bin/claude` | Yes |
-| **Google Antigravity CLI** | `agy` | Official native installer (`https://antigravity.google/cli/install.sh`) | Proprietary closed-source (Google Antigravity Terms) | `~/.local/bin/agy` | Yes |
-| **OpenCode** | `opencode` | `npm:@opencode/cli` ([github.com/anomalyco/opencode](https://github.com/anomalyco/opencode)) | MIT | `~/.local/npm-global/bin/opencode` | Yes |
-| **GitHub Copilot CLI** | `copilot` | Official native installer (`https://gh.io/copilot-install`, SHA-256 verified release tarball) | Proprietary (GitHub Copilot CLI License; requires entitled GitHub Copilot subscription) | `~/.local/bin/copilot` | Yes |
-| **Freebuff** | `freebuff` | `npm:freebuff` | MIT (launcher downloads checksum-verified native platform binary on first run) | `~/.local/npm-global/bin/freebuff` | Yes |
+| Runtime | Priority | Command | Official Upstream Channel | License / Redistribution Notes | Persistent Install Location | Automated Native CI (`amd64` & `arm64`) | Live Auth & Inference |
+|---|---|---|---|---|---|---|---|
+| **OpenAI Codex CLI** | Primary | `codex` | `npm:@openai/codex` ([github.com/openai/codex](https://github.com/openai/codex)) | Apache-2.0 (CLI source); model usage governed by OpenAI terms | `~/.local/npm-global/bin/codex` | Install, update, `--version`, `login --help`, post-replacement execution | Manual acceptance |
+| **Anthropic Claude Code** | Primary | `claude` | Official native installer (`https://claude.ai/install.sh`); npm package `@anthropic-ai/claude-code` is deprecated upstream | Proprietary (All Rights Reserved; Anthropic Consumer / Commercial Terms) | `~/.local/bin/claude` | Install, update, `--version`, `auth --help`, post-replacement execution | Manual acceptance |
+| **Google Antigravity CLI** | Primary | `agy` | Official native installer (`https://antigravity.google/cli/install.sh`) and built-in `agy update` | Proprietary closed-source (Google Antigravity Terms) | `~/.local/bin/agy` | Install, update, `--version`, `--help`, post-replacement execution | Manual acceptance |
+| **OpenCode** | Secondary | `opencode` | `npm:@opencode/cli` ([github.com/anomalyco/opencode](https://github.com/anomalyco/opencode)) | MIT | `~/.local/npm-global/bin/opencode` | Install, update, `--version`, post-replacement execution | Manual acceptance |
+| **GitHub Copilot CLI** | Secondary | `copilot` | Official native installer (`https://gh.io/copilot-install`, SHA-256 verified release tarball) | Proprietary (GitHub Copilot CLI License; requires entitled GitHub Copilot subscription) | `~/.local/bin/copilot` | Install, update, `--version`, post-replacement execution | Manual acceptance |
+| **Freebuff** | Secondary | `freebuff` | `npm:freebuff` | MIT (launcher downloads checksum-verified native platform binary on first run) | `~/.local/npm-global/bin/freebuff` | Install, update, first-run native download + `--version`, post-replacement execution | Manual acceptance |
+
+> [!NOTE]
+> **Verification boundary:** Automated native CI (`scripts/Test-SoveraignContainer.ps1` on native `ubuntu-26.04` and `ubuntu-26.04-arm` runners) verifies installation, update, native executable invocation (`--version` and non-authenticated CLI help), and executable functionality after container replacement — **with zero subscription credentials and zero inference tokens**. Live provider authentication, credential persistence, and authenticated inference are verified separately by a human operator during [manual acceptance](manual-acceptance.md).
 
 ### Why All Agent Runtimes Are Provisioned Post-Deployment
 
@@ -115,8 +118,77 @@ Soveraign preserves unmodified native behavior for open and runtime-specific sta
 - **Model Context Protocol (MCP):** Persistent `/home/agent/.agent/mcp` plus runtime-native MCP configuration stored in `/home/agent`.
 - **Runtime configuration & conversation history:** Stored inside the instance's persistent `/home/agent` volume, surviving container replacement without touching the immutable OCI image.
 
-## 5. Runtime-Specific Notes
+## 5. Headless Provider Authentication in the Soveraign Container Topology
 
-- **Headless OAuth login:** Because the image intentionally omits a graphical desktop and browser, interactive OAuth flows use device codes, terminal login URLs, or SSH local port forwarding from the operator's workstation (for example, `ssh -L 1455:localhost:1455 operator@host` for loopback OAuth callbacks).
-- **Freebuff first launch:** The `freebuff` npm package is a lightweight MIT launcher that downloads and SHA-256-verifies its native `linux-x64` or `linux-arm64` binary on first interactive run; outbound HTTPS access is required on first execution, and the downloaded binary persists under `/home/agent`.
-- **Automated vs. manual testing:** Automated CI tests verify runtime exclusion from the base image, `soveraign-install-runtime` behavior, and executable resolution/persistence without requiring consumer credentials or billable inference. Interactive authentication and live tasks are verified via [docs/manual-acceptance.md](manual-acceptance.md).
+By design, Soveraign omits a graphical desktop and web browser and publishes **no container ports** (`docker/compose.yaml` isolates each container inside its own network namespace).
+
+> [!IMPORTANT]
+> **Why naive `ssh -L` port forwarding to the execution host does not work:** Running `ssh -L 1455:localhost:1455 operator@execution-host` forwards port `1455` to the *execution host's* loopback interface — not into the container's network namespace. Furthermore, even publishing a Docker port forwards to the container's bridge interface (`eth0`), which still cannot reach an OAuth callback server bound strictly to `127.0.0.1` inside the container. Always prefer native device-code or hosted-callback authorization flows that require no port forwarding at all.
+
+Perform all initial interactive logins inside the target instance via `docker exec -it <instance> bash` (inside `tmux` as the non-root `agent` user).
+
+### 5.1 OpenAI Codex CLI (`codex`)
+
+- **Preferred (native headless device authorization — no ports required):**
+  1. Ensure device-code sign-in is enabled in your ChatGPT account security settings (or allowed by your workspace policy).
+  2. Inside the container, run:
+     ```bash
+     codex login --device-auth
+     ```
+  3. Open the printed verification URL in a browser on your local workstation, sign in with your authorized OpenAI account, and enter the one-time device code.
+  4. Confirm login status with `codex login status`.
+- **Optional explicit metered API billing (only when intended):**
+  ```bash
+  printenv OPENAI_API_KEY | codex login --with-api-key
+  ```
+- **Minimal loopback callback fallback (only if device-code auth is disabled by workspace policy):**
+  Do not install a browser or expose public ports. Instead, keep the container's zero-port boundary intact and relay the single callback request inside the container's own loopback namespace:
+  1. In terminal 1 inside the container, start `codex login`. Copy the printed OAuth URL.
+  2. Open that URL in your local workstation browser and complete sign-in.
+  3. When your browser redirects to `http://localhost:1455/auth/callback?...` and displays a local connection error (expected because nothing listens on your workstation), copy the **complete redirect URL** from the browser address bar.
+  4. In terminal 2 on the execution host, deliver that callback directly inside the container's loopback interface:
+     ```bash
+     docker exec <instance> curl -fsS '<paste-full-localhost-callback-url>'
+     ```
+  5. Terminal 1 completes login and stores credentials under `/home/agent/.codex/`.
+
+### 5.2 Anthropic Claude Code (`claude`)
+
+- **Preferred (native headless interactive login — no ports required):**
+  1. Inside the container, run:
+     ```bash
+     claude auth login          # defaults to --claudeai (Claude subscription)
+     # Optional flags: --sso (SSO), --console (explicit Anthropic Console API billing)
+     ```
+  2. Copy the printed authorization URL and open it in a browser on your local workstation to sign in with your authorized Anthropic account.
+  3. Copy the authorization code displayed by the browser and paste it back into the container terminal prompt.
+  4. Confirm login status with `claude auth status --text`.
+- **Documented long-lived subscription token option (headless/automation):**
+  Run `claude setup-token` on a browser-equipped workstation with your authorized Claude subscription to generate a long-lived OAuth token, then configure `CLAUDE_CODE_OAUTH_TOKEN` privately inside the target instance (never commit it or share it across unauthorized users).
+- **Optional explicit metered API billing (only when intended):**
+  Set `ANTHROPIC_API_KEY` privately in the instance environment (or use `claude auth login --console`).
+
+### 5.3 Google Antigravity CLI (`agy`)
+
+- **Preferred (native headless hosted-callback login — no ports required):**
+  1. Inside the container (`tmux`), launch `agy` interactively (do not use `agy -p` before authenticating).
+  2. Because no local GUI browser is present, `agy` uses Google's hosted callback (`https://antigravity.google/oauth-callback`), prints the Google OAuth URL, and displays:
+     `Or, paste the authorization code here and press Enter:`
+  3. Open the printed URL in a browser on your local workstation and sign in with your authorized Google account.
+  4. Copy the authorization code shown after consent and paste it directly into the `agy` terminal prompt.
+- **Headless credential persistence note (awaiting live verification):**
+  Soveraign containers run headless without a desktop keyring daemon (`libsecret`/`dbus`). During manual acceptance on the first native ARM64 deployment, verify that `agy` persists its credentials cleanly under `/home/agent` across both subsequent `agy -p` runs and container replacement (`up -d --force-recreate`).
+
+### 5.4 Secondary Runtimes (`opencode`, `copilot`, `freebuff`)
+
+- **OpenCode (`opencode`):** Configure your chosen authorized provider interactively inside `opencode`.
+- **GitHub Copilot CLI (`copilot`):** Run `copilot` interactively and complete GitHub's native device/login flow against an entitled GitHub Copilot subscription.
+- **Freebuff (`freebuff`):** The npm launcher downloads and SHA-256-verifies its native `linux-x64` or `linux-arm64` binary on first run (requiring outbound HTTPS on first invocation) and persists it under `/home/agent`; authenticate interactively via `freebuff login`.
+
+### 5.5 Verification Status: Automated vs. Manual Acceptance
+
+| Verification Area | Status | Evidence / Owner |
+|---|---|---|
+| Base image excludes all vendor runtimes and credentials | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`) |
+| `soveraign-install-runtime` install, update, `--version`, primary auth CLI flags (`codex login --help`, `claude auth --help`, `agy --help`), and post-replacement executable execution for all six runtimes | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`, zero credentials / zero inference) |
+| Live interactive provider authentication (`codex login --device-auth`, `claude auth login`, `agy` code-paste), credential persistence without desktop keyring, and live engineering tasks | **Awaiting manual acceptance** | Operator verification on first native ARM64 deployment ([docs/manual-acceptance.md](manual-acceptance.md)) |

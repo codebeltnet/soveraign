@@ -22,7 +22,7 @@ The following interfaces constitute Soveraign's public compatibility surface. In
 | In-container elevation | Passwordless `sudo` configured via `/etc/sudoers.d/agent` (`privileged: false`, standard Docker confinement) |
 | Home directory | `/home/agent` |
 | Default workspace | `/workspace` |
-| Init / Entrypoint | `/usr/bin/tini -- /usr/local/bin/soveraign-entrypoint` |
+| Init / Entrypoint | `/usr/bin/tini -- /usr/local/bin/soveraign-entrypoint` (single PID 1 init strategy; `docker/compose.yaml` omits redundant `init: true`) |
 | Default command | `sleep infinity` |
 | Locale & terminal | `LANG=en_US.UTF-8`, `LC_ALL=en_US.UTF-8`, `TERM=xterm-256color`, `COLORTERM=truecolor` |
 

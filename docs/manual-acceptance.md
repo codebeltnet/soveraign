@@ -55,10 +55,13 @@ Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately ru
    ```bash
    soveraign-install-runtime list
    ```
-3. Inside a persistent `tmux` session, authenticate each chosen official runtime through its native login flow (or SSH port forwarding where loopback OAuth is needed) without extracting tokens or injecting unexpected metered API keys.
+3. Inside a persistent `tmux` session, authenticate each chosen official runtime using the headless container procedures documented in [docs/runtimes.md](runtimes.md) (no exposed container ports, no token extraction, and no unintended metered API keys):
+   - **Codex:** `codex login --device-auth` (then verify `codex login status`), or the in-container loopback callback relay if device-code sign-in is disabled by workspace policy.
+   - **Claude Code:** `claude auth login` (copy URL -> authorize in workstation browser -> paste authorization code; verify `claude auth status --text`), or `claude setup-token` where preferred.
+   - **Antigravity:** Run `agy` interactively (copy URL -> authorize in workstation browser -> paste authorization code at the prompt).
 4. Execute a small, real read-only engineering task (for example, summarizing a repository in `/workspace`) for each chosen runtime.
 5. Verify runtime updates work independently (`soveraign-install-runtime update <runtime>`).
-6. **Pass criteria:** Each selected official runtime installs and updates cleanly on the native architecture, authenticates natively, and completes a representative task with proper terminal rendering (UTF-8, colors, interactive input).
+6. **Pass criteria:** Each selected official runtime installs and updates cleanly on the native architecture, authenticates natively without exposing container ports, persists credentials cleanly in the headless container (without requiring a desktop keyring daemon), and completes a representative task with proper terminal rendering (UTF-8, colors, interactive input).
 
 ## Test 4: Persistence Across Container Replacement vs. Non-Persistent System Layer
 
@@ -77,14 +80,14 @@ Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately ru
 1. Start a long-running process inside `accept-a` (e.g., `sleep 600` in `tmux`).
 2. From the host, test each external operator control:
    - **Pause / Resume:** `docker compose -f docker/compose.yaml --env-file .env.inst-a pause` -> confirm container is frozen -> `unpause`.
-   - **Network isolation:** `docker network disconnect accept-a_default accept-a` -> confirm outbound requests fail immediately -> `docker network connect accept-a_default accept-a`.
-   - **Emergency kill switch:** `docker compose -f docker/compose.yaml --env-file .env.inst-a kill` -> confirm immediate termination.
-   - **Clean restart:** `docker compose -f docker/compose.yaml --env-file .env.inst-a up -d` -> confirm idle container returns with persistent volumes intact and zero idle inference activity.
-3. **Pass criteria:** All host-level intervention controls act immediately and cannot be bypassed from inside the container.
+   - **Network isolation:** Enumerate all attached networks (`docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' accept-a`), disconnect every attached network, verify `docker inspect -f '{{json .NetworkSettings.Networks}}' accept-a` returns `{}` and outbound requests fail immediately, then reconnect (`docker network connect accept-a_default accept-a`).
+   - **Emergency kill switch & restart-policy verification:** Run `docker compose -f docker/compose.yaml --env-file .env.inst-a kill` -> confirm immediate termination and verify the container remains stopped (`docker compose -f docker/compose.yaml --env-file .env.inst-a ps -a` and `docker inspect -f '{{.State.Status}} restarting={{.State.Restarting}}' accept-a` report `exited` and `restarting=false`).
+   - **Clean restart:** `docker compose -f docker/compose.yaml --env-file .env.inst-a up -d` -> confirm idle container returns with PID 1 `tini`, persistent volumes intact, and zero idle inference activity.
+3. **Pass criteria:** All host-level intervention controls act immediately, cannot be bypassed from inside the container, and confirm complete network isolation and non-restarting stopped state.
 
 ## Test 6: Backup, Restore, and Native External Docker Engine (Optional)
 
-1. Follow the backup and restore procedure in [docs/operations.md](operations.md) against `accept-a` into a scratch instance (`accept-restore-check`) and verify files and runtime binaries recover cleanly.
+1. Follow the project-derived backup and clean-volume restore procedure in [docs/operations.md](operations.md) against `accept-a` into a scratch instance (`accept-restore-check`) and verify files, runtime binaries, and `1000:1000` ownership recover cleanly without overlaying stale state.
 2. If container builds inside the workspace are required, connect an isolated external rootless or mTLS remote Docker engine via [examples/compose.docker-remote.yaml](../examples/compose.docker-remote.yaml) and verify:
    ```bash
    docker version
