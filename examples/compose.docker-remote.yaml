@@ -1,0 +1,20 @@
+# Optional Compose override for explicitly authorizing an isolated external
+# rootless or remote Docker engine via DOCKER_HOST.
+#
+# Usage:
+#   docker compose -f docker/compose.yaml -f examples/compose.docker-remote.yaml up -d
+#
+# Security notice:
+#   Do NOT mount the host rootful /var/run/docker.sock unless you accept full
+#   host-root equivalence. Prefer a dedicated rootless Docker daemon or an
+#   isolated TLS-authenticated remote Docker engine. See docs/security.md.
+
+services:
+  agent:
+    environment:
+      DOCKER_HOST: ${SOVERAIGN_DOCKER_HOST:?Set SOVERAIGN_DOCKER_HOST to a dedicated rootless or remote Docker endpoint}
+      # Uncomment when using mutual TLS with a remote Docker daemon:
+      # DOCKER_TLS_VERIFY: "1"
+      # DOCKER_CERT_PATH: /run/soveraign/docker-certs
+    # volumes:
+    #   - /path/to/scoped-client-certs:/run/soveraign/docker-certs:ro
