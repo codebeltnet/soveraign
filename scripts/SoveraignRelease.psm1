@@ -1158,6 +1158,19 @@ function Test-SoveraignReleaseArchive {
 
 #region OCI archive assembly
 
+function Write-SoveraignTarDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Formats.Tar.TarWriter] $Writer,
+        [Parameter(Mandatory)][string] $Name
+    )
+
+    $entry = [System.Formats.Tar.UstarTarEntry]::new([System.Formats.Tar.TarEntryType]::Directory, $Name)
+    $entry.ModificationTime = [DateTimeOffset]::FromUnixTimeSeconds(0)
+    $entry.Mode = [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute, GroupRead, GroupExecute, OtherRead, OtherExecute'
+    $Writer.WriteEntry($entry)
+}
+
 function Write-SoveraignTarEntry {
     [CmdletBinding()]
     param(
@@ -1171,6 +1184,84 @@ function Write-SoveraignTarEntry {
     $entry.Mode = [System.IO.UnixFileMode]'UserRead, UserWrite, GroupRead, OtherRead'
     $entry.DataStream = $Data
     $Writer.WriteEntry($entry)
+}
+
+function Expand-SoveraignOciArchive {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $ArchivePath,
+        [Parameter(Mandatory)][string] $Destination
+    )
+
+    # Extract verified OCI content into a caller-owned OCI layout directory without restoring foreign tar
+    # ownership. On unprivileged Linux runners, Skopeo's oci-archive transport untars into /var/tmp and fails
+    # with EPERM chown when creating missing parent directories (such as blobs/sha256).
+    $fullArchive = [System.IO.Path]::GetFullPath($ArchivePath)
+    if (-not (Test-Path -LiteralPath $fullArchive -PathType Leaf)) {
+        throw "OCI archive '$fullArchive' does not exist."
+    }
+    $fullDestination = [System.IO.Path]::GetFullPath($Destination)
+    New-Item -ItemType Directory -Path (Join-Path $fullDestination 'blobs/sha256') -Force | Out-Null
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $buffer = [byte[]]::new(1MB)
+    $stream = [System.IO.File]::OpenRead($fullArchive)
+    try {
+        $reader = [System.Formats.Tar.TarReader]::new($stream, $true)
+        try {
+            while ($null -ne ($entry = $reader.GetNextEntry($false))) {
+                if ($entry.EntryType -eq [System.Formats.Tar.TarEntryType]::Directory) {
+                    continue
+                }
+                $name = Get-SoveraignTarEntryName -Entry $entry
+                if ($entry.EntryType -notin @([System.Formats.Tar.TarEntryType]::RegularFile, [System.Formats.Tar.TarEntryType]::V7RegularFile)) {
+                    throw "OCI archive entry '$name' has unsupported type '$($entry.EntryType)'."
+                }
+                $expectedHex = $null
+                if ($name -cmatch '^blobs/sha256/(?<hex>[0-9a-f]{64})$') {
+                    $expectedHex = $Matches['hex']
+                }
+                elseif ($name -cne 'oci-layout' -and $name -cne 'index.json') {
+                    throw "Unexpected OCI archive entry '$name'."
+                }
+                if (-not $seen.Add($name)) {
+                    throw "OCI archive contains duplicate entry '$name'."
+                }
+                $hash = if ($expectedHex) { [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256) } else { $null }
+                $target = [System.IO.File]::Create((Join-Path $fullDestination $name))
+                try {
+                    if ($null -ne $entry.DataStream) {
+                        while (($read = $entry.DataStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                            $target.Write($buffer, 0, $read)
+                            if ($null -ne $hash) { $hash.AppendData($buffer, 0, $read) }
+                        }
+                    }
+                    if ($null -ne $hash) {
+                        $actualHex = [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+                        if ($actualHex -cne $expectedHex) {
+                            throw "OCI blob 'sha256:$expectedHex' content does not match its digest (found sha256:$actualHex)."
+                        }
+                    }
+                }
+                finally {
+                    $target.Dispose()
+                    if ($null -ne $hash) { $hash.Dispose() }
+                }
+            }
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+
+    if (-not $seen.Contains('oci-layout') -or -not $seen.Contains('index.json')) {
+        throw "OCI archive '$fullArchive' is missing 'oci-layout' or 'index.json'."
+    }
+
+    $fullDestination
 }
 
 function ConvertTo-SoveraignJsonBytes {
@@ -1237,6 +1328,8 @@ function New-SoveraignReleaseArchive {
         try {
             Write-SoveraignTarEntry -Writer $writer -Name 'oci-layout' -Data ([System.IO.MemoryStream]::new((ConvertTo-SoveraignJsonBytes -InputObject ([ordered]@{ imageLayoutVersion = '1.0.0' }))))
             Write-SoveraignTarEntry -Writer $writer -Name 'index.json' -Data ([System.IO.MemoryStream]::new((ConvertTo-SoveraignJsonBytes -InputObject $layout)))
+            Write-SoveraignTarDirectory -Writer $writer -Name 'blobs/'
+            Write-SoveraignTarDirectory -Writer $writer -Name 'blobs/sha256/'
             Write-SoveraignTarEntry -Writer $writer -Name "blobs/sha256/$($indexDigest.Substring(7))" -Data ([System.IO.MemoryStream]::new($indexBytes))
             $null = $written.Add($indexDigest)
 
@@ -2207,44 +2300,62 @@ function Publish-SoveraignImage {
 
     $plan = Get-SoveraignTagPlan -Version $Version -Repository $Repository
     $published = [System.Collections.Generic.List[object]]::new()
-
-    $existing = Get-SoveraignRegistryManifest -Reference $plan.ExactTag
-    $existingDigest = if ($null -ne $existing) { $existing.Digest } else { $null }
-    $action = Resolve-SoveraignExactTagAction -Tag $plan.ExactTag -ExpectedDigest $IndexDigest -ExistingDigest $existingDigest
-    if ($action -ceq 'Publish') {
-        $null = Invoke-Skopeo -Arguments @('copy', '--all', '--preserve-digests', "oci-archive:$($ArchivePath):$($plan.OciVersionTag)", "docker://$($plan.ExactTag)")
-    }
-    $actual = Get-SoveraignRegistryManifest -Reference $plan.ExactTag
-    if ($null -eq $actual -or $actual.Digest -cne $IndexDigest) {
-        throw "Registry tag '$($plan.ExactTag)' does not reference the verified index '$IndexDigest' after promotion."
-    }
-    $published.Add([pscustomobject]@{ tag = $plan.OciVersionTag; action = $action; digest = $IndexDigest; family = 'exact' })
-
-    foreach ($tagName in $plan.FloatingTagNames) {
-        $reference = "$($plan.Repository):$tagName"
-        $current = Get-SoveraignRegistryManifest -Reference $reference
-        $currentDigest = $null
-        $currentVersion = $null
-        if ($null -ne $current) {
-            $currentDigest = $current.Digest
-            $annotations = $current.Document['annotations']
-            if ($annotations -is [System.Collections.IDictionary]) { $currentVersion = [string]$annotations['org.opencontainers.image.version'] }
+    $fullArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
+    $layoutDir = $null
+    $getLayoutSource = {
+        if ($null -eq $layoutDir) {
+            $layoutDir = Join-Path (Split-Path -Parent $fullArchivePath) ".oci-layout-$([guid]::NewGuid().ToString('N'))"
+            $null = Expand-SoveraignOciArchive -ArchivePath $fullArchivePath -Destination $layoutDir
         }
-        $floatingAction = Resolve-SoveraignFloatingTagAction -Tag $reference -Version $Version -ExpectedDigest $IndexDigest -ExistingDigest $currentDigest -ExistingVersion $currentVersion
-        if ($floatingAction -ceq 'Publish') {
-            $null = Invoke-Skopeo -Arguments @('copy', '--all', '--preserve-digests', "docker://$($plan.Repository)@$IndexDigest", "docker://$reference")
-            $after = Get-SoveraignRegistryManifest -Reference $reference
-            if ($null -eq $after -or $after.Digest -cne $IndexDigest) {
-                throw "Registry tag '$reference' does not reference the verified index '$IndexDigest' after promotion."
+        "oci:$($layoutDir):$($plan.OciVersionTag)"
+    }
+
+    try {
+        $existing = Get-SoveraignRegistryManifest -Reference $plan.ExactTag
+        $existingDigest = if ($null -ne $existing) { $existing.Digest } else { $null }
+        $action = Resolve-SoveraignExactTagAction -Tag $plan.ExactTag -ExpectedDigest $IndexDigest -ExistingDigest $existingDigest
+        if ($action -ceq 'Publish') {
+            $source = . $getLayoutSource
+            $null = Invoke-Skopeo -Arguments @('copy', '--all', '--preserve-digests', $source, "docker://$($plan.ExactTag)")
+        }
+        $actual = Get-SoveraignRegistryManifest -Reference $plan.ExactTag
+        if ($null -eq $actual -or $actual.Digest -cne $IndexDigest) {
+            throw "Registry tag '$($plan.ExactTag)' does not reference the verified index '$IndexDigest' after promotion."
+        }
+        $published.Add([pscustomobject]@{ tag = $plan.OciVersionTag; action = $action; digest = $IndexDigest; family = 'exact' })
+
+        foreach ($tagName in $plan.FloatingTagNames) {
+            $reference = "$($plan.Repository):$tagName"
+            $current = Get-SoveraignRegistryManifest -Reference $reference
+            $currentDigest = $null
+            $currentVersion = $null
+            if ($null -ne $current) {
+                $currentDigest = $current.Digest
+                $annotations = $current.Document['annotations']
+                if ($annotations -is [System.Collections.IDictionary]) { $currentVersion = [string]$annotations['org.opencontainers.image.version'] }
             }
-            $published.Add([pscustomobject]@{ tag = $tagName; action = $floatingAction; digest = $IndexDigest; family = 'floating' })
+            $floatingAction = Resolve-SoveraignFloatingTagAction -Tag $reference -Version $Version -ExpectedDigest $IndexDigest -ExistingDigest $currentDigest -ExistingVersion $currentVersion
+            if ($floatingAction -ceq 'Publish') {
+                $source = . $getLayoutSource
+                $null = Invoke-Skopeo -Arguments @('copy', '--all', '--preserve-digests', $source, "docker://$reference")
+                $after = Get-SoveraignRegistryManifest -Reference $reference
+                if ($null -eq $after -or $after.Digest -cne $IndexDigest) {
+                    throw "Registry tag '$reference' does not reference the verified index '$IndexDigest' after promotion."
+                }
+                $published.Add([pscustomobject]@{ tag = $tagName; action = $floatingAction; digest = $IndexDigest; family = 'floating' })
+            }
+            elseif ($floatingAction -ceq 'Retain') {
+                Write-Host "Floating tag '$reference' already references newer version $currentVersion; retaining it to prevent regression."
+                $published.Add([pscustomobject]@{ tag = $tagName; action = $floatingAction; digest = $currentDigest; family = 'floating' })
+            }
+            else {
+                $published.Add([pscustomobject]@{ tag = $tagName; action = $floatingAction; digest = $IndexDigest; family = 'floating' })
+            }
         }
-        elseif ($floatingAction -ceq 'Retain') {
-            Write-Host "Floating tag '$reference' already references newer version $currentVersion; retaining it to prevent regression."
-            $published.Add([pscustomobject]@{ tag = $tagName; action = $floatingAction; digest = $currentDigest; family = 'floating' })
-        }
-        else {
-            $published.Add([pscustomobject]@{ tag = $tagName; action = $floatingAction; digest = $IndexDigest; family = 'floating' })
+    }
+    finally {
+        if ($null -ne $layoutDir) {
+            Remove-Item -LiteralPath $layoutDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -2413,6 +2524,7 @@ Export-ModuleMember -Function @(
     'Test-SoveraignPlatformArchive'
     'Test-SoveraignReleaseArchive'
     'New-SoveraignReleaseArchive'
+    'Expand-SoveraignOciArchive'
     'Export-SoveraignSbom'
     'Split-SoveraignReleaseArchive'
     'Test-SoveraignBuildProvenance'
