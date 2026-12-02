@@ -5,11 +5,14 @@
 #   - semantic version and OCI tag policy (exact, minor, and major tags; prereleases exact only; never `latest`),
 #   - offline verification of BuildKit OCI archives (blob integrity, platforms, labels, SBOM, provenance),
 #   - assembly of one multi-architecture OCI index from native-verified archives without rebuilding,
-#   - draft GitHub Release reconciliation, deployment evidence resolution, Docker Hub promotion,
-#     floating-tag regression protection, and published-content verification.
+#   - durable release assets: the verified archive is split below GitHub's per-file limit, attached to the
+#     draft GitHub Release, and reconstructed and re-verified from those assets during deployment,
+#   - GitHub-signed build provenance created by release.yml and verified against the originating release run,
+#   - draft GitHub Release reconciliation, deployment evidence resolution, Docker Hub promotion (including
+#     first-release repository creation), floating-tag regression protection, and published-content verification.
 #
-# External tools (skopeo, gh, git) are invoked only through Invoke-SoveraignNativeCommand so behavior is
-# deterministic and unit-testable.
+# External tools (skopeo, gh, git) are invoked only through Invoke-SoveraignNativeCommand, and HTTP requests
+# only through Invoke-SoveraignHttpRequest, so behavior is deterministic and unit-testable.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,9 +23,17 @@ $script:CanonicalGitHubRepository = 'codebeltnet/soveraign'
 $script:CanonicalSourceUrl = 'https://github.com/codebeltnet/soveraign'
 $script:ReleaseWorkflowPath = '.github/workflows/release.yml'
 $script:DeployWorkflowPath = '.github/workflows/deploy.yml'
-$script:ReleaseArtifactName = 'soveraign-release'
 $script:ReleaseRecordName = 'soveraign-release.json'
 $script:ReleaseArchiveName = 'soveraign.oci.tar'
+# Codebelt convention (docfx, csrun): 1 GiB pieces, well below GitHub's 2 GiB per-asset limit.
+$script:ReleaseArchivePartPrefix = 'soveraign.oci.part'
+$script:ReleaseArchivePartPattern = '^soveraign\.oci\.part\d{3}$'
+$script:DefaultReleaseArchivePartSize = 1GB
+$script:GitHubAssetSizeLimit = 2GB
+$script:BuildProvenancePredicateType = 'https://slsa.dev/provenance/v1'
+$script:PublicationPredicateType = 'https://in-toto.io/attestation/release/v0.1'
+$script:DockerHubTokenUrl = 'https://auth.docker.io/token'
+$script:DockerHubRegistryUrl = 'https://registry-1.docker.io'
 $script:SupportedArchitectures = [string[]]@('amd64', 'arm64')
 $script:RequiredRuntimeSmokeTargets = [string[]]@('antigravity', 'claude', 'codex', 'copilot', 'freebuff', 'opencode')
 $script:OciIndexMediaType = 'application/vnd.oci.image.index.v1+json'
@@ -292,17 +303,171 @@ function Invoke-SoveraignGitHubApi {
     return , (ConvertFrom-Json -InputObject $stdout -AsHashtable -Depth 100)
 }
 
+function Get-SoveraignRegistryFailureKind {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Message)
+
+    # Codebelt convention: only an explicit registry "unknown" response means absence. Everything else fails closed,
+    # but is classified so operators can tell retryable registry faults from credential problems.
+    if ($Message -match '(?i)\bmanifest unknown\b|MANIFEST_UNKNOWN|\bname unknown\b|NAME_UNKNOWN') { return 'Missing' }
+    if ($Message -match '(?i)toomanyrequests|too many requests|\b429\b|\b50[0234]\b|internal server error|bad gateway|service unavailable|gateway time-?out|i/o timeout|TLS handshake timeout|connection reset|connection refused|no such host|unexpected EOF|context deadline exceeded') { return 'Transient' }
+    if ($Message -match '(?i)\bdenied\b|unauthorized|authentication required|\b401\b|\b403\b|forbidden') { return 'Denied' }
+    return 'Unknown'
+}
+
+function Get-SoveraignRegistryFailureHint {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Kind)
+
+    switch ($Kind) {
+        'Transient' { 'transient registry error; nothing was overwritten and promotion is idempotent, so re-run the deployment job' }
+        'Denied' { 'registry authentication or authorization failure' }
+        default { 'unclassified registry error' }
+    }
+}
+
 function Invoke-Skopeo {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string[]] $Arguments)
 
     $result = Invoke-SoveraignNativeCommand -FilePath 'skopeo' -ArgumentList $Arguments
     if ($result.ExitCode -ne 0) {
-        throw "skopeo $($Arguments[0]) failed (exit $($result.ExitCode)): $($result.StdErr.Trim())"
+        $hint = Get-SoveraignRegistryFailureHint -Kind (Get-SoveraignRegistryFailureKind -Message $result.StdErr)
+        throw "skopeo $($Arguments[0]) failed (exit $($result.ExitCode); $hint): $($result.StdErr.Trim())"
     }
     $text = (ConvertFrom-SoveraignUtf8 -Bytes $result.StdOut).Trim()
     if ($text) { Write-Host $text }
     $result.StdOut
+}
+
+function Invoke-SoveraignHttpRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Uri,
+        [hashtable] $Headers = @{}
+    )
+
+    $client = [System.Net.Http.HttpClient]::new()
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds(60)
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Uri)
+        foreach ($name in $Headers.Keys) {
+            $null = $request.Headers.TryAddWithoutValidation($name, [string]$Headers[$name])
+        }
+        try {
+            $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        }
+        catch {
+            # Network-level failures (DNS, TLS, timeouts) carry no HTTP status and are always treated as transient.
+            return [pscustomobject]@{ StatusCode = 0; Content = [byte[]]@(); Error = $_.Exception.Message }
+        }
+        [pscustomobject]@{
+            StatusCode = [int]$response.StatusCode
+            Content    = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            Error      = ''
+        }
+    }
+    finally {
+        $client.Dispose()
+    }
+}
+
+function Test-SoveraignTransientHttpStatus {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int] $StatusCode)
+
+    $StatusCode -eq 0 -or $StatusCode -eq 429 -or $StatusCode -ge 500
+}
+
+function ConvertFrom-SoveraignJwtPayload {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Token)
+
+    $segments = $Token.Split('.')
+    if ($segments.Count -ne 3) { throw 'Docker Hub returned a malformed registry token.' }
+    $payload = $segments[1].Replace('-', '+').Replace('_', '/')
+    $payload = $payload.PadRight($payload.Length + ((4 - $payload.Length % 4) % 4), '=')
+    ConvertFrom-Json -InputObject ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload))) -AsHashtable -Depth 20
+}
+
+function Get-SoveraignDockerHubRepositoryName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Reference)
+
+    # Returns the Docker Hub repository path (namespace/name) of a docker.io reference, or $null for other registries.
+    $pattern = '^(?:' + (($script:DockerHubAliases | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')/(?<name>[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+)(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$'
+    if ($Reference -cmatch $pattern) { return $Matches['name'] }
+    return $null
+}
+
+function Get-SoveraignDockerHubToken {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][string] $Actions,
+        [string] $BasicAuth
+    )
+
+    $headers = @{}
+    if ($BasicAuth) { $headers['Authorization'] = "Basic $BasicAuth" }
+    $response = Invoke-SoveraignHttpRequest -Uri "$($script:DockerHubTokenUrl)?service=registry.docker.io&scope=repository:$($Repository):$Actions" -Headers $headers
+    if (Test-SoveraignTransientHttpStatus -StatusCode $response.StatusCode) {
+        throw "Docker Hub token service is unavailable (HTTP $($response.StatusCode)$(if ($response.Error) { ": $($response.Error)" })); transient registry error, nothing was changed. Re-run the deployment job."
+    }
+    if ($response.StatusCode -eq 401) {
+        throw "Docker Hub authentication failure: the token service rejected the configured credentials for '$Repository' (HTTP 401). Check DOCKERHUB_USERNAME and DOCKERHUB_TOKEN."
+    }
+    if ($response.StatusCode -ne 200) {
+        throw "Docker Hub token service returned HTTP $($response.StatusCode) for '$Repository'; failing closed."
+    }
+    $token = [string](ConvertFrom-Json -InputObject (ConvertFrom-SoveraignUtf8 -Bytes $response.Content) -AsHashtable)['token']
+    $claims = ConvertFrom-SoveraignJwtPayload -Token $token
+    $granted = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in @($claims['access'])) {
+        if ($entry -is [System.Collections.IDictionary] -and $entry['type'] -ceq 'repository' -and $entry['name'] -ceq $Repository) {
+            $granted.AddRange([string[]]@($entry['actions']))
+        }
+    }
+    [pscustomobject]@{ Token = $token; Actions = [string[]]$granted.ToArray() }
+}
+
+function Get-SoveraignDockerHubBasicAuth {
+    [CmdletBinding()]
+    param([string] $ConfigPath = (Get-SoveraignDockerConfigPath))
+
+    $key = Assert-SoveraignDockerHubCredential -ConfigPath $ConfigPath
+    $config = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $ConfigPath -Raw) -AsHashtable -Depth 20
+    [string]$config['auths'][$key]['auth']
+}
+
+function Resolve-SoveraignDockerHubDenial {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [string] $ConfigPath = (Get-SoveraignDockerConfigPath)
+    )
+
+    # Docker Hub answers a pull for a repository that does not exist yet exactly like a pull it refuses: an access-less
+    # token followed by 401. Docker Hub creates the repository on the first authorized push, so resolve the ambiguity with
+    # the existing publication credentials only: a push-scoped token must grant push, and the registry must then report
+    # NAME_UNKNOWN. No repository is provisioned and no Docker Hub management API is used.
+    $grant = Get-SoveraignDockerHubToken -Repository $Repository -Actions 'pull,push' -BasicAuth (Get-SoveraignDockerHubBasicAuth -ConfigPath $ConfigPath)
+    if ('push' -cnotin $grant.Actions) {
+        throw "Docker Hub authorization failure: the configured credentials are not permitted to push to '$Repository' (granted: '$($grant.Actions -join ',')'). The first release creates the repository on push, which requires a token allowed to create repositories in the namespace."
+    }
+    $probe = Invoke-SoveraignHttpRequest -Uri "$($script:DockerHubRegistryUrl)/v2/$Repository/tags/list" -Headers @{ Authorization = "Bearer $($grant.Token)" }
+    $body = ConvertFrom-SoveraignUtf8 -Bytes $probe.Content
+    if ($probe.StatusCode -eq 404 -and $body -cmatch 'NAME_UNKNOWN') {
+        Write-Host "Docker Hub repository '$Repository' does not exist yet; it is created by the first authorized push."
+        return 'Missing'
+    }
+    if (Test-SoveraignTransientHttpStatus -StatusCode $probe.StatusCode) {
+        throw "Docker Hub registry is unavailable (HTTP $($probe.StatusCode)) while resolving '$Repository'; transient registry error, nothing was changed. Re-run the deployment job."
+    }
+    if ($probe.StatusCode -in 401, 403) {
+        throw "Docker Hub authorization failure: '$Repository' refused registry access (HTTP $($probe.StatusCode)) despite a push grant; failing closed."
+    }
+    throw "Docker Hub repository '$Repository' answered HTTP $($probe.StatusCode) after pull inspection was denied; cannot prove it is absent, failing closed: $body"
 }
 
 function Get-SoveraignRegistryManifest {
@@ -311,10 +476,16 @@ function Get-SoveraignRegistryManifest {
 
     $result = Invoke-SoveraignNativeCommand -FilePath 'skopeo' -ArgumentList @('inspect', '--raw', "docker://$Reference")
     if ($result.ExitCode -ne 0) {
-        if ($result.StdErr -match '(?i)\bmanifest unknown\b|MANIFEST_UNKNOWN|\bname unknown\b|NAME_UNKNOWN') {
+        $kind = Get-SoveraignRegistryFailureKind -Message $result.StdErr
+        if ($kind -ceq 'Missing') {
             return $null
         }
-        throw "Could not inspect registry reference '$Reference' (exit $($result.ExitCode)); failing closed: $($result.StdErr.Trim())"
+        $dockerHubName = Get-SoveraignDockerHubRepositoryName -Reference $Reference
+        if ($kind -ceq 'Denied' -and $dockerHubName) {
+            $null = Resolve-SoveraignDockerHubDenial -Repository $dockerHubName
+            return $null
+        }
+        throw "Could not inspect registry reference '$Reference' (exit $($result.ExitCode); $(Get-SoveraignRegistryFailureHint -Kind $kind)); failing closed: $($result.StdErr.Trim())"
     }
 
     [pscustomobject]@{
@@ -355,6 +526,41 @@ function Assert-SoveraignDockerHubCredential {
         throw "No inline Docker Hub credential found in '$ConfigPath'$store. Registry authentication must remain available for promotion and attestation."
     }
     $match
+}
+
+function Assert-SoveraignPublicDistribution {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][string] $Tag,
+        [Parameter(Mandatory)][string] $ExpectedDigest
+    )
+
+    # Docker Hub repositories created by the first push inherit the namespace's default visibility. Public distribution is
+    # therefore proven after publication, anonymously, exactly as a consumer without credentials would pull.
+    $name = Get-SoveraignDockerHubRepositoryName -Reference "$($Repository):$Tag"
+    if (-not $name) { throw "Public distribution can only be verified for Docker Hub repositories; got '$Repository'." }
+    $remedy = "Docker Hub repositories created automatically on first push inherit the namespace's default visibility. Make '$name' public on Docker Hub, then re-run the deployment job (promotion is idempotent)."
+    $grant = Get-SoveraignDockerHubToken -Repository $name -Actions 'pull'
+    if ('pull' -cnotin $grant.Actions) {
+        throw "Docker Hub repository '$name' is not anonymously pullable. $remedy"
+    }
+    $accept = (@($script:OciIndexMediaType, $script:OciManifestMediaType, 'application/vnd.docker.distribution.manifest.list.v2+json') -join ', ')
+    $response = Invoke-SoveraignHttpRequest -Uri "$($script:DockerHubRegistryUrl)/v2/$name/manifests/$Tag" -Headers @{ Authorization = "Bearer $($grant.Token)"; Accept = $accept }
+    if (Test-SoveraignTransientHttpStatus -StatusCode $response.StatusCode) {
+        throw "Docker Hub registry is unavailable (HTTP $($response.StatusCode)) while verifying anonymous access to '$($name):$Tag'; transient registry error. Re-run the deployment job."
+    }
+    if ($response.StatusCode -in 401, 403) {
+        throw "Docker Hub tag '$($name):$Tag' is not anonymously pullable (HTTP $($response.StatusCode)). $remedy"
+    }
+    if ($response.StatusCode -ne 200) {
+        throw "Anonymous pull of '$($name):$Tag' returned HTTP $($response.StatusCode); public distribution is not verified."
+    }
+    $digest = "sha256:$(Get-SoveraignSha256 -Bytes $response.Content)"
+    if ($digest -cne $ExpectedDigest) {
+        throw "Anonymous pull of '$($name):$Tag' returned '$digest', not the verified '$ExpectedDigest'."
+    }
+    Write-Host "Verified anonymous public pull of $($name):$Tag ($digest)."
 }
 
 #endregion
@@ -1109,6 +1315,120 @@ function Export-SoveraignSbom {
     }
 }
 
+function Split-SoveraignReleaseArchive {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $ArchivePath,
+        [Parameter(Mandatory)][string] $Destination,
+        [long] $PartSize = $script:DefaultReleaseArchivePartSize
+    )
+
+    if ($PartSize -le 0 -or $PartSize -ge $script:GitHubAssetSizeLimit) {
+        throw "Release archive part size $PartSize must be positive and below GitHub's $($script:GitHubAssetSizeLimit)-byte per-asset limit."
+    }
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $pieces = [System.Collections.Generic.List[object]]::new()
+    $buffer = [byte[]]::new([Math]::Min([long]1MB, $PartSize))
+    $source = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($ArchivePath))
+    try {
+        while ($source.Position -lt $source.Length) {
+            $name = '{0}{1:D3}' -f $script:ReleaseArchivePartPrefix, $pieces.Count
+            $remaining = [Math]::Min($PartSize, $source.Length - $source.Position)
+            $bytes = $remaining
+            $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+            $target = [System.IO.File]::Create([System.IO.Path]::GetFullPath((Join-Path $Destination $name)))
+            try {
+                while ($remaining -gt 0) {
+                    $count = [int][Math]::Min([long]$buffer.Length, $remaining)
+                    $source.ReadExactly($buffer, 0, $count)
+                    $target.Write($buffer, 0, $count)
+                    $hash.AppendData($buffer, 0, $count)
+                    $remaining -= $count
+                }
+            }
+            finally {
+                $target.Dispose()
+            }
+            $pieces.Add([ordered]@{ name = $name; sha256 = [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant(); bytes = [long]$bytes })
+            $hash.Dispose()
+        }
+    }
+    finally {
+        $source.Dispose()
+    }
+    , $pieces.ToArray()
+}
+
+function Test-SoveraignProvenanceResult {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Result,
+        [Parameter(Mandatory)][string] $SubjectName,
+        [Parameter(Mandatory)][string] $SubjectDigest,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    if ($Result -isnot [System.Collections.IDictionary] -or $Result['verificationResult'] -isnot [System.Collections.IDictionary]) { return $false }
+    $statement = $Result['verificationResult']['statement']
+    $signature = $Result['verificationResult']['signature']
+    if ($statement -isnot [System.Collections.IDictionary] -or $signature -isnot [System.Collections.IDictionary] -or $signature['certificate'] -isnot [System.Collections.IDictionary]) { return $false }
+
+    # The Fulcio certificate binds the signature to the exact workflow run that built and verified the release.
+    $runPrefix = [regex]::Escape("https://github.com/$($script:CanonicalGitHubRepository)/actions/runs/$RunId/attempts/")
+    if ([string]$signature['certificate']['runInvocationURI'] -cnotmatch "^$runPrefix[1-9]\d*$") { return $false }
+    foreach ($subject in @($statement['subject'])) {
+        if ($subject -is [System.Collections.IDictionary] -and $subject['name'] -ceq $SubjectName -and
+            $subject['digest'] -is [System.Collections.IDictionary] -and "sha256:$($subject['digest']['sha256'])" -ceq $SubjectDigest) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-SoveraignBuildProvenance {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable] $Archive,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Record,
+        [Parameter(Mandatory)][string] $WorkDir
+    )
+
+    # The signed OCI index binds both platform manifests and both BuildKit attestation manifests by digest, and those
+    # attestation manifests bind the complete embedded SPDX SBOM and SLSA provenance layers by digest. The subjects are
+    # read from the verified archive itself, so a GitHub-signed statement for these exact bytes is required.
+    $subjects = [ordered]@{ 'OCI index' = [string]$Record['indexDigest'] }
+    foreach ($platform in @($Record['platforms'])) {
+        $subjects["$($platform['platform']) manifest"] = [string]$platform['manifestDigest']
+    }
+    $runId = [string]$Record['releaseRun']['id']
+    New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+    try {
+        foreach ($label in $subjects.Keys) {
+            $digest = $subjects[$label]
+            $subjectPath = [System.IO.Path]::GetFullPath((Join-Path $WorkDir "$($digest.Substring(7)).json"))
+            [System.IO.File]::WriteAllBytes($subjectPath, (Read-SoveraignOciBlobBytes -Archive $Archive -Digest $digest))
+            $output = Invoke-SoveraignGh -Arguments @(
+                'attestation', 'verify', $subjectPath
+                '--repo', $script:CanonicalGitHubRepository
+                '--signer-workflow', "$($script:CanonicalGitHubRepository)/$($script:ReleaseWorkflowPath)"
+                '--source-ref', "refs/tags/$($Record['tag'])"
+                '--source-digest', [string]$Record['sourceCommit']
+                '--predicate-type', $script:BuildProvenancePredicateType
+                '--deny-self-hosted-runners'
+                '--format', 'json')
+            $results = @(ConvertFrom-Json -InputObject $output -AsHashtable -Depth 100)
+            $bound = @($results | Where-Object { Test-SoveraignProvenanceResult -Result $_ -SubjectName $Record['imageRepository'] -SubjectDigest $digest -RunId $runId })
+            if ($bound.Count -eq 0) {
+                throw "No build provenance signed by release run $runId of $($Record['tag']) binds the $label '$digest' as '$($Record['imageRepository'])'."
+            }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Verified GitHub-signed build provenance from $($script:ReleaseWorkflowPath) run $runId for $($subjects.Count) subject(s) of $($Record['tag'])."
+}
+
 #endregion
 
 #region Workflow helpers
@@ -1346,6 +1666,8 @@ function Invoke-SoveraignAssemble {
                 manifestDigest    = $platform.ManifestDigest
                 configDigest      = $platform.ConfigDigest
                 attestationDigest = $platform.AttestationDigest
+                sbomDigest        = $platform.SbomDigest
+                provenanceDigest  = $platform.ProvenanceDigest
                 sbom              = [ordered]@{ name = $sbom.Name; sha256 = $sbom.Sha256; bytes = $sbom.Bytes }
                 native            = [ordered]@{
                     runId               = [string]$natives[$arch]['run']['id']
@@ -1370,12 +1692,14 @@ function Invoke-SoveraignAssemble {
         archive          = [ordered]@{ name = $script:ReleaseArchiveName; sha256 = $final.Archive.Sha256; bytes = $final.Archive.Bytes }
         platforms        = $platformRecords.ToArray()
         releaseRun       = [ordered]@{ id = $RunId; attempt = $RunAttempt; workflow = $script:ReleaseWorkflowPath }
-        releaseArtifact  = $script:ReleaseArtifactName
     }
     Write-SoveraignJsonFile -InputObject $releaseRecord -Path (Join-Path $OutDir $script:ReleaseRecordName)
 
     Write-SoveraignOutput -Name 'version' -Value $version
     Write-SoveraignOutput -Name 'index-digest' -Value $final.IndexDigest
+    foreach ($arch in $script:SupportedArchitectures) {
+        Write-SoveraignOutput -Name "$arch-digest" -Value $final.Platforms["linux/$arch"].ManifestDigest
+    }
     $plannedTags = ($plan.TagNames | ForEach-Object { '`' + $_ + '`' }) -join ', '
     Write-SoveraignSummary -Lines @(
         "### Soveraign $Tag release candidate"
@@ -1391,11 +1715,77 @@ function Invoke-SoveraignAssemble {
     $releaseRecord
 }
 
+function Invoke-SoveraignSplit {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $OutDir,
+        [Parameter(Mandatory)][string] $AssetsDir,
+        [long] $PartSizeBytes = $script:DefaultReleaseArchivePartSize
+    )
+
+    $record = Read-SoveraignJsonFile -Path (Join-Path $OutDir $script:ReleaseRecordName) -Purpose 'Assembled release record'
+    $archivePath = Join-Path $OutDir $script:ReleaseArchiveName
+    if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or (Get-SoveraignFileSha256 -Path $archivePath) -cne $record['archive']['sha256']) {
+        throw 'Assembled release archive does not match its release record; refusing to prepare release assets.'
+    }
+    if ((Test-Path -LiteralPath $AssetsDir) -and @(Get-ChildItem -LiteralPath $AssetsDir -Force).Count -gt 0) {
+        throw "Release asset directory '$AssetsDir' must be empty."
+    }
+
+    $record['pieces'] = Split-SoveraignReleaseArchive -ArchivePath $archivePath -Destination $AssetsDir -PartSize $PartSizeBytes
+    foreach ($name in @("$($script:ReleaseArchiveName).sha256") + @($record['platforms'] | ForEach-Object { [string]$_['sbom']['name'] })) {
+        Copy-Item -LiteralPath (Join-Path $OutDir $name) -Destination (Join-Path $AssetsDir $name)
+    }
+    Write-SoveraignJsonFile -InputObject $record -Path (Join-Path $AssetsDir $script:ReleaseRecordName)
+    Write-Host "Prepared $(@($record['pieces']).Count) OCI archive piece(s) below GitHub's per-asset limit in '$AssetsDir'."
+    $record
+}
+
+function Invoke-SoveraignVerifyProvenance {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Tag,
+        [Parameter(Mandatory)][string] $ArchivePath,
+        [Parameter(Mandatory)][string] $AssetsDir,
+        [string] $Revision = $env:GITHUB_SHA
+    )
+
+    $record = Read-SoveraignJsonFile -Path (Join-Path $AssetsDir $script:ReleaseRecordName) -Purpose 'Release record'
+    Assert-SoveraignReleaseRecord -Record $record -Tag $Tag -Commit $Revision
+    $archive = Read-SoveraignOciArchive -Path $ArchivePath
+    if ($archive.Sha256 -cne $record['archive']['sha256']) {
+        throw 'Release archive does not match the release record; refusing to verify its provenance.'
+    }
+    Test-SoveraignBuildProvenance -Archive $archive -Record $record -WorkDir (Join-Path (Split-Path -Parent $archive.Path) '.provenance')
+}
+
 function Get-SoveraignReleaseAssetNames {
     [CmdletBinding()]
-    param()
+    param([System.Collections.IDictionary] $Record)
 
-    [string[]]@($script:ReleaseRecordName, "$($script:ReleaseArchiveName).sha256", 'soveraign.amd64.spdx.json', 'soveraign.arm64.spdx.json')
+    $names = [string[]]@($script:ReleaseRecordName, "$($script:ReleaseArchiveName).sha256", 'soveraign.amd64.spdx.json', 'soveraign.arm64.spdx.json')
+    if ($null -ne $Record) {
+        $names += [string[]]@($Record['pieces'] | ForEach-Object { [string]$_['name'] })
+    }
+    $names
+}
+
+function Test-SoveraignReleasePieces {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Collections.IDictionary] $Record)
+
+    $pieces = @($Record['pieces'])
+    if ($pieces.Count -eq 0 -or $Record['archive'] -isnot [System.Collections.IDictionary]) { return $false }
+    $total = [long]0
+    for ($i = 0; $i -lt $pieces.Count; $i++) {
+        $piece = $pieces[$i]
+        if ($piece -isnot [System.Collections.IDictionary] -or $piece['name'] -cne ('{0}{1:D3}' -f $script:ReleaseArchivePartPrefix, $i) -or
+            [string]$piece['sha256'] -cnotmatch '^[0-9a-f]{64}$' -or [long]$piece['bytes'] -le 0 -or [long]$piece['bytes'] -ge $script:GitHubAssetSizeLimit) {
+            return $false
+        }
+        $total += [long]$piece['bytes']
+    }
+    return $total -eq [long]$Record['archive']['bytes']
 }
 
 function Find-SoveraignReleasesByTag {
@@ -1414,18 +1804,27 @@ function Invoke-SoveraignDraftRelease {
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string] $Tag,
         [Parameter(Mandatory)][string] $AssetsDir,
-        [string] $Repository = $env:GITHUB_REPOSITORY
+        [string] $Repository = $env:GITHUB_REPOSITORY,
+        [string] $Revision = $env:GITHUB_SHA
     )
 
     $semver = Resolve-SoveraignReleaseTag -Tag $Tag
-    $expectedNames = Get-SoveraignReleaseAssetNames
+    $record = Read-SoveraignJsonFile -Path (Join-Path $AssetsDir $script:ReleaseRecordName) -Purpose 'Release record'
+    Assert-SoveraignReleaseRecord -Record $record -Tag $Tag -Commit $Revision
+    $expectedNames = Get-SoveraignReleaseAssetNames -Record $record
     $files = @(Get-ChildItem -LiteralPath $AssetsDir -File | Sort-Object Name)
     $names = [string[]]@($files | ForEach-Object Name)
     $sortedExpected = [string[]]$expectedNames.Clone()
     [Array]::Sort($sortedExpected, [StringComparer]::Ordinal)
     [Array]::Sort($names, [StringComparer]::Ordinal)
     if (($names -join ',') -cne ($sortedExpected -join ',')) {
-        throw "Release evidence must contain exactly '$($sortedExpected -join ', ')'; found '$($names -join ', ')'."
+        throw "Release assets must contain exactly '$($sortedExpected -join ', ')'; found '$($names -join ', ')'."
+    }
+    foreach ($piece in @($record['pieces'])) {
+        $piecePath = Join-Path $AssetsDir $piece['name']
+        if ((Get-SoveraignFileSha256 -Path $piecePath) -cne $piece['sha256'] -or (Get-Item -LiteralPath $piecePath).Length -ne [long]$piece['bytes']) {
+            throw "OCI archive piece '$($piece['name'])' does not match the release record."
+        }
     }
     $paths = [string[]]@($files | ForEach-Object FullName)
     $prereleaseFlag = $semver.IsPrerelease.ToString().ToLowerInvariant()
@@ -1483,8 +1882,13 @@ function Invoke-SoveraignDraftRelease {
         }
     }
 
-    Write-SoveraignSummary -Lines @("### Draft GitHub Release $Tag", '', "- Release evidence verified: $($sortedExpected -join ', ')", '- Publish the draft release to request Docker Hub promotion through the Production environment.')
-    Write-Host "Verified $($files.Count) evidence asset(s) on draft GitHub Release $Tag."
+    Write-SoveraignSummary -Lines @(
+        "### Draft GitHub Release $Tag"
+        ''
+        "- Durable release assets verified by size and SHA-256 digest: $($sortedExpected -join ', ')"
+        "- Verified OCI archive: $(@($record['pieces']).Count) piece(s), $($record['archive']['bytes']) bytes, SHA-256 ``$($record['archive']['sha256'])``"
+        '- Publish the draft release to request Docker Hub promotion through the Production environment.')
+    Write-Host "Verified $($files.Count) durable asset(s) on draft GitHub Release $Tag."
 }
 
 function Assert-SoveraignReleaseRecord {
@@ -1512,10 +1916,10 @@ function Assert-SoveraignReleaseRecord {
         archive          = ($Record['archive'] -is [System.Collections.IDictionary] -and $Record['archive']['name'] -ceq $script:ReleaseArchiveName -and [string]$Record['archive']['sha256'] -cmatch '^[0-9a-f]{64}$')
         platforms        = ((@($Record['platforms'] | ForEach-Object { $_['platform'] }) -join ',') -ceq 'linux/amd64,linux/arm64')
         releaseRun       = ($Record['releaseRun'] -is [System.Collections.IDictionary] -and [string]$Record['releaseRun']['id'] -cmatch '^[1-9]\d*$' -and $Record['releaseRun']['workflow'] -ceq $script:ReleaseWorkflowPath)
-        releaseArtifact  = ($Record['releaseArtifact'] -ceq $script:ReleaseArtifactName)
+        pieces           = (Test-SoveraignReleasePieces -Record $Record)
     }
     foreach ($platform in @($Record['platforms'])) {
-        foreach ($key in 'manifestDigest', 'configDigest', 'attestationDigest') {
+        foreach ($key in 'manifestDigest', 'configDigest', 'attestationDigest', 'sbomDigest', 'provenanceDigest') {
             if ([string]$platform[$key] -cnotmatch $script:DigestPattern) { $checks['platforms'] = $false }
         }
     }
@@ -1523,6 +1927,42 @@ function Assert-SoveraignReleaseRecord {
     if ($failed.Count -gt 0) {
         throw "Release record does not match the resolved release identity ($($failed -join ', '))."
     }
+}
+
+function Get-SoveraignReleaseAssetInventory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Release,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Record
+    )
+
+    # The published release must carry exactly the durable assets the release record describes. GitHub's own asset
+    # digests are authoritative for downloads; archive pieces must additionally match the record's checksums.
+    $expected = Get-SoveraignReleaseAssetNames -Record $Record
+    $attached = @{}
+    foreach ($asset in @($Release['assets'])) { $attached[[string]$asset['name']] = $asset }
+    $sortedExpected = [string[]]$expected.Clone()
+    [Array]::Sort($sortedExpected, [StringComparer]::Ordinal)
+    $attachedNames = [string[]]@($attached.Keys)
+    [Array]::Sort($attachedNames, [StringComparer]::Ordinal)
+    if (($attachedNames -join ',') -cne ($sortedExpected -join ',')) {
+        throw "Published release assets '$($attachedNames -join ', ')' do not match the durable release inventory '$($sortedExpected -join ', ')'. Soveraign never rebuilds a verified release; publish a new patch release instead."
+    }
+
+    $pieces = @{}
+    foreach ($piece in @($Record['pieces'])) { $pieces[[string]$piece['name']] = $piece }
+    $inventory = [ordered]@{}
+    foreach ($name in $expected) {
+        $asset = $attached[$name]
+        if ([string]$asset['digest'] -cnotmatch $script:DigestPattern) {
+            throw "Published release asset '$name' has no authoritative SHA-256 digest."
+        }
+        if ($pieces.ContainsKey($name) -and ($asset['digest'] -cne "sha256:$($pieces[$name]['sha256'])" -or [long]$asset['size'] -ne [long]$pieces[$name]['bytes'])) {
+            throw "Published release asset '$name' does not match the OCI archive piece recorded in the release record."
+        }
+        $inventory[$name] = [ordered]@{ id = $asset['id']; digest = [string]$asset['digest']; size = [long]$asset['size'] }
+    }
+    $inventory
 }
 
 function Invoke-SoveraignResolve {
@@ -1605,11 +2045,7 @@ function Invoke-SoveraignResolve {
         throw "Release workflow run $runId is not a successful tag push of '$Tag' at '$commit'; refusing stale or unverified evidence."
     }
 
-    $artifacts = Invoke-SoveraignGitHubApi -Endpoint "repos/$Repository/actions/runs/$runId/artifacts?name=$($script:ReleaseArtifactName)"
-    $matching = @(@($artifacts['artifacts']) | Where-Object { $null -ne $_ -and $_['name'] -ceq $script:ReleaseArtifactName })
-    if ($matching.Count -ne 1 -or $matching[0]['expired'] -eq $true) {
-        throw "Verified release artifact '$($script:ReleaseArtifactName)' from run $runId is expired or unavailable. Soveraign never rebuilds a verified release; publish a new patch release instead."
-    }
+    $assets = Get-SoveraignReleaseAssetInventory -Release $release -Record $record
 
     $identity = [ordered]@{
         tag          = $Tag
@@ -1618,8 +2054,8 @@ function Invoke-SoveraignResolve {
         sha          = $commit
         releaseId    = $release['id']
         runId        = $runId
-        artifactId   = $matching[0]['id']
         recordSha256 = $recordSha
+        assets       = $assets
     }
     Write-SoveraignJsonFile -InputObject $identity -Path (Join-Path $ResolvedDir 'identity.json')
     Write-SoveraignOutput -Name 'version' -Value $semver.Version
@@ -1666,17 +2102,97 @@ function Invoke-SoveraignVerifyRelease {
     $final = Test-SoveraignReleaseArchive -Path $archivePath -Version $record['version'] -Revision $record['sourceCommit'] -ExpectedIndexDigest $record['indexDigest'] -ExpectedSha256 $record['archive']['sha256']
     foreach ($platformRecord in @($record['platforms'])) {
         $platform = $final.Platforms[[string]$platformRecord['platform']]
-        if ($platform.ManifestDigest -cne $platformRecord['manifestDigest'] -or $platform.ConfigDigest -cne $platformRecord['configDigest'] -or $platform.AttestationDigest -cne $platformRecord['attestationDigest']) {
+        if ($platform.ManifestDigest -cne $platformRecord['manifestDigest'] -or $platform.ConfigDigest -cne $platformRecord['configDigest'] -or $platform.AttestationDigest -cne $platformRecord['attestationDigest'] -or
+            $platform.SbomDigest -cne $platformRecord['sbomDigest'] -or $platform.ProvenanceDigest -cne $platformRecord['provenanceDigest']) {
             throw "Release archive content for $($platformRecord['platform']) differs from the release record."
         }
         $sbomPath = Join-Path $ArtifactDir ([string]$platformRecord['sbom']['name'])
         if (-not (Test-Path -LiteralPath $sbomPath -PathType Leaf) -or (Get-SoveraignFileSha256 -Path $sbomPath) -cne $platformRecord['sbom']['sha256']) {
             throw "SBOM evidence for $($platformRecord['platform']) does not match the release record."
         }
+        # The SPDX release asset must be exactly the complete predicate embedded in the verified (and signed) index.
+        $derivedPath = "$sbomPath.derived"
+        try {
+            $derived = Export-SoveraignSbom -Archive $final.Archive -SbomDigest $platform.SbomDigest -Destination $derivedPath
+        }
+        finally {
+            Remove-Item -LiteralPath $derivedPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($derived.Sha256 -cne $platformRecord['sbom']['sha256']) {
+            throw "SBOM evidence for $($platformRecord['platform']) is not the SPDX document embedded in the verified OCI index."
+        }
     }
 
-    Write-SoveraignSummary -Lines @("### Verified Soveraign $($record['tag']) release artifact", '', "- OCI index: ``$($record['indexDigest'])``", "- Release run: $($record['releaseRun']['id'])", "- Source commit: ``$($record['sourceCommit'])``")
-    Write-Host "Verified release artifact for $($record['tag']) ($($record['indexDigest']))."
+    Write-SoveraignSummary -Lines @("### Verified Soveraign $($record['tag']) release archive", '', "- OCI index: ``$($record['indexDigest'])``", "- Release run: $($record['releaseRun']['id'])", "- Source commit: ``$($record['sourceCommit'])``")
+    Write-Host "Verified release archive for $($record['tag']) ($($record['indexDigest']))."
+    $final
+}
+
+function Save-SoveraignReleaseAsset {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Tag,
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][string] $Directory,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Asset
+    )
+
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    $null = Invoke-SoveraignGh -Arguments @('release', 'download', $Tag, '--repo', $Repository, '--pattern', $Name, '--dir', $Directory, '--clobber')
+    $path = Join-Path $Directory $Name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or "sha256:$(Get-SoveraignFileSha256 -Path $path)" -cne $Asset['digest'] -or (Get-Item -LiteralPath $path).Length -ne [long]$Asset['size']) {
+        throw "Release asset '$Name' could not be downloaded or does not match its published SHA-256 digest and size."
+    }
+    $path
+}
+
+function Invoke-SoveraignRestore {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $ResolvedDir,
+        [Parameter(Mandatory)][string] $ArtifactDir,
+        [string] $Repository = $env:GITHUB_REPOSITORY
+    )
+
+    # Recovery depends only on durable GitHub Release assets: download, verify, and reassemble the exact verified archive.
+    $resolved = Read-SoveraignResolvedRelease -ResolvedDir $ResolvedDir
+    $record = $resolved.Record
+    $tag = [string]$resolved.Identity['tag']
+    $assets = $resolved.Identity['assets']
+    if ($assets -isnot [System.Collections.IDictionary]) {
+        throw 'Resolved release identity has no durable asset inventory.'
+    }
+    foreach ($name in Get-SoveraignReleaseAssetNames) {
+        $null = Save-SoveraignReleaseAsset -Tag $tag -Repository $Repository -Name $name -Directory $ArtifactDir -Asset $assets[$name]
+    }
+
+    $archivePath = [System.IO.Path]::GetFullPath((Join-Path $ArtifactDir $script:ReleaseArchiveName))
+    $piecesDir = Join-Path $ArtifactDir '.pieces'
+    $output = [System.IO.File]::Create($archivePath)
+    try {
+        foreach ($piece in @($record['pieces'])) {
+            $piecePath = Save-SoveraignReleaseAsset -Tag $tag -Repository $Repository -Name $piece['name'] -Directory $piecesDir -Asset $assets[[string]$piece['name']]
+            if ((Get-SoveraignFileSha256 -Path $piecePath) -cne $piece['sha256']) {
+                throw "OCI archive piece '$($piece['name'])' differs from the release record."
+            }
+            $pieceStream = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($piecePath))
+            try { $pieceStream.CopyTo($output) } finally { $pieceStream.Dispose() }
+            Remove-Item -LiteralPath $piecePath -Force
+        }
+    }
+    finally {
+        $output.Dispose()
+        Remove-Item -LiteralPath $piecesDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ((Get-SoveraignFileSha256 -Path $archivePath) -cne $record['archive']['sha256']) {
+        throw 'Reconstructed OCI archive does not match the release record checksum.'
+    }
+    Write-Host "Reconstructed $($script:ReleaseArchiveName) from $(@($record['pieces']).Count) durable release asset piece(s)."
+
+    $final = Invoke-SoveraignVerifyRelease -ResolvedDir $ResolvedDir -ArtifactDir $ArtifactDir
+    Test-SoveraignBuildProvenance -Archive $final.Archive -Record $record -WorkDir (Join-Path $ArtifactDir '.provenance')
+    Write-SoveraignOutput -Name 'index-digest' -Value $final.IndexDigest
     $final.IndexDigest
 }
 
@@ -1755,6 +2271,11 @@ function Invoke-SoveraignPublish {
     $published = Publish-SoveraignImage -ArchivePath ([System.IO.Path]::GetFullPath($archivePath)) -Version $record['version'] -IndexDigest $record['indexDigest'] -Repository $record['imageRepository']
     Write-SoveraignJsonFile -InputObject ([ordered]@{ tag = $record['tag']; indexDigest = $record['indexDigest']; tags = $published }) -Path (Join-Path $OutDir 'published.json')
 
+    # Publication evidence (in-toto release predicate), distinct from the build provenance signed by release.yml.
+    $repositoryPath = ([string]$record['imageRepository']).Substring(([string]$record['imageRepository']).IndexOf('/') + 1)
+    $predicatePath = Join-Path $OutDir 'publication-predicate.json'
+    Write-SoveraignJsonFile -InputObject ([ordered]@{ purl = "pkg:docker/$repositoryPath@$($record['version'])"; releaseId = [string]$record['tag'] }) -Path $predicatePath
+    Write-SoveraignOutput -Name 'publication-predicate' -Value ([System.IO.Path]::GetFullPath($predicatePath))
     Write-SoveraignOutput -Name 'index-digest' -Value $record['indexDigest']
     foreach ($platformRecord in @($record['platforms'])) {
         $arch = ([string]$platformRecord['platform']).Split('/')[1]
@@ -1827,14 +2348,32 @@ function Invoke-SoveraignVerifyPublished {
         throw "Published OCI index contains $($descriptors.Count) manifests; expected exactly two platforms and two attestations."
     }
 
+    Assert-SoveraignPublicDistribution -Repository $repository -Tag ([string]$record['exactTag']) -ExpectedDigest $expected
+
+    # Build provenance: signed by release.yml for the tagged commit, resolved from GitHub's attestation store against the
+    # digests now served by Docker Hub.
     $subjects = [string[]]@($expected) + [string[]]@($record['platforms'] | ForEach-Object { [string]$_['manifestDigest'] })
     foreach ($digest in $subjects) {
-        foreach ($source in @('--bundle-from-oci', $null)) {
-            $arguments = [System.Collections.Generic.List[string]]::new()
-            $arguments.AddRange([string[]]@('attestation', 'verify', "oci://$repository@$digest", '--repo', $script:CanonicalGitHubRepository, '--signer-workflow', "$($script:CanonicalGitHubRepository)/$($script:DeployWorkflowPath)"))
-            if ($source) { $arguments.Add($source) }
-            $null = Invoke-SoveraignGh -Arguments $arguments.ToArray()
-        }
+        $null = Invoke-SoveraignGh -Arguments @(
+            'attestation', 'verify', "oci://$repository@$digest"
+            '--repo', $script:CanonicalGitHubRepository
+            '--signer-workflow', "$($script:CanonicalGitHubRepository)/$($script:ReleaseWorkflowPath)"
+            '--source-ref', "refs/tags/$($record['tag'])"
+            '--source-digest', [string]$record['sourceCommit']
+            '--predicate-type', $script:BuildProvenancePredicateType
+            '--deny-self-hosted-runners')
+    }
+    # Publication evidence: signed by deploy.yml and stored both in Docker Hub (OCI referrers) and GitHub.
+    foreach ($source in @('--bundle-from-oci', $null)) {
+        $arguments = [System.Collections.Generic.List[string]]::new()
+        $arguments.AddRange([string[]]@(
+                'attestation', 'verify', "oci://$repository@$expected"
+                '--repo', $script:CanonicalGitHubRepository
+                '--signer-workflow', "$($script:CanonicalGitHubRepository)/$($script:DeployWorkflowPath)"
+                '--predicate-type', $script:PublicationPredicateType
+                '--deny-self-hosted-runners'))
+        if ($source) { $arguments.Add($source) }
+        $null = Invoke-SoveraignGh -Arguments $arguments.ToArray()
     }
 
     $tagLines = @($published['tags'] | ForEach-Object { '- `' + "$($repository):$($_['tag'])" + '` (' + $_['action'] + ')' })
@@ -1845,7 +2384,8 @@ function Invoke-SoveraignVerifyPublished {
             "- Source commit: ``$($record['sourceCommit'])``"
             "- Release run: $($record['releaseRun']['id'])"
             "- Prerelease: $($semver.IsPrerelease.ToString().ToLowerInvariant())"
-            '- Registry manifests, platform coverage, content digests, and GitHub attestations (registry and GitHub API) verified.'
+            '- Registry manifests, platform coverage, content digests, and anonymous public pull verified.'
+            '- Build provenance (signed by release.yml) and publication evidence (signed by deploy.yml, registry and GitHub API) verified.'
         ) + $tagLines)
     Write-Host "Verified Docker Hub publication and attestations for $($record['tag'])."
 }
@@ -1863,21 +2403,30 @@ Export-ModuleMember -Function @(
     'Invoke-SoveraignGh'
     'Invoke-SoveraignGitHubApi'
     'Invoke-Skopeo'
+    'Get-SoveraignRegistryFailureKind'
+    'Invoke-SoveraignHttpRequest'
+    'Resolve-SoveraignDockerHubDenial'
     'Get-SoveraignRegistryManifest'
     'Assert-SoveraignDockerHubCredential'
+    'Assert-SoveraignPublicDistribution'
     'Read-SoveraignOciArchive'
     'Test-SoveraignPlatformArchive'
     'Test-SoveraignReleaseArchive'
     'New-SoveraignReleaseArchive'
     'Export-SoveraignSbom'
+    'Split-SoveraignReleaseArchive'
+    'Test-SoveraignBuildProvenance'
     'Get-SoveraignReleaseAssetNames'
     'Assert-SoveraignReleaseRecord'
     'Invoke-SoveraignValidateTag'
     'Invoke-SoveraignRecordNative'
     'Invoke-SoveraignAssemble'
+    'Invoke-SoveraignSplit'
+    'Invoke-SoveraignVerifyProvenance'
     'Invoke-SoveraignDraftRelease'
     'Invoke-SoveraignResolve'
     'Invoke-SoveraignVerifyRelease'
+    'Invoke-SoveraignRestore'
     'Publish-SoveraignImage'
     'Invoke-SoveraignPublish'
     'Invoke-SoveraignVerifyPublished'
