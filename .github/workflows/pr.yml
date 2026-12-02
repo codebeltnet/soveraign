@@ -61,6 +61,23 @@ jobs:
         shell: pwsh
         run: ./tests/Invoke-UnitTests.ps1 -CoverageOutputDir ./coverage
 
+  oci-promotion:
+    name: Real Skopeo OCI promotion integration (ubuntu-26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install Skopeo
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+
+      - name: Verify unprivileged Skopeo OCI archive assembly and promotion against disposable local registry
+        shell: pwsh
+        run: ./tests/Test-SoveraignOciPromotion.ps1
+
   containers:
     uses: ./.github/workflows/container.yml
     with:
@@ -69,7 +86,7 @@ jobs:
   quality-gate:
     name: Required quality gate
     if: ${{ always() }}
-    needs: [validate, containers]
+    needs: [validate, oci-promotion, containers]
     runs-on: ubuntu-26.04
     steps:
       - env:

@@ -739,6 +739,50 @@ Describe 'Build-once multi-architecture assembly' {
         $sbom = Export-SoveraignSbom -Archive $final.Archive -SbomDigest $final.Platforms['linux/amd64'].SbomDigest -Destination (Join-Path $TestDrive 'asm/sbom.spdx.json')
         (Get-Content -LiteralPath (Join-Path $TestDrive 'asm/sbom.spdx.json') -Raw | ConvertFrom-Json).spdxVersion | Should -Be 'SPDX-2.3'
         $sbom.Name | Should -Be 'sbom.spdx.json'
+
+        # Verify explicit directory entries are emitted so rootless OCI tools never implicitly chown blobs/sha256.
+        $dirEntries = [System.Collections.Generic.List[string]]::new()
+        $tarStream = [System.IO.File]::OpenRead($first.Path)
+        try {
+            $tarReader = [System.Formats.Tar.TarReader]::new($tarStream, $true)
+            try {
+                while ($null -ne ($tarEntry = $tarReader.GetNextEntry($false))) {
+                    if ($tarEntry.EntryType -eq [System.Formats.Tar.TarEntryType]::Directory) {
+                        $dirEntries.Add($tarEntry.Name)
+                    }
+                }
+            }
+            finally { $tarReader.Dispose() }
+        }
+        finally { $tarStream.Dispose() }
+        $dirEntries.ToArray() | Should -Be @('blobs/', 'blobs/sha256/')
+    }
+
+    It 'expands OCI archives with or without explicit directory entries and rejects malformed entries' {
+        $withDirs = New-SoveraignReleaseArchive -Inputs @($script:AmdInput, $script:ArmInput) -OutputPath (Join-Path $TestDrive 'asm/expand/with-dirs.oci.tar') -Version '0.1.0' -Revision $script:Rev
+        $expandedWith = Expand-SoveraignOciArchive -ArchivePath $withDirs.Path -Destination (Join-Path $TestDrive 'asm/expand/out-with')
+        Test-Path -LiteralPath (Join-Path $expandedWith 'oci-layout') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $expandedWith 'index.json') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $expandedWith "blobs/sha256/$($withDirs.IndexDigest.Substring(7))") | Should -BeTrue
+
+        $withoutDirs = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/without-dirs.oci.tar') -Architectures @('amd64', 'arm64') -Release
+        $expandedWithout = Expand-SoveraignOciArchive -ArchivePath $withoutDirs.Path -Destination (Join-Path $TestDrive 'asm/expand/out-without')
+        Test-Path -LiteralPath (Join-Path $expandedWithout "blobs/sha256/$($withoutDirs.IndexDigest.Substring(7))") | Should -BeTrue
+        (Get-Item -LiteralPath (Join-Path $expandedWithout "blobs/sha256/$($withoutDirs.Roles['amd64/empty'].Substring(7))")).Length | Should -Be 0
+
+        { Expand-SoveraignOciArchive -ArchivePath (Join-Path $TestDrive 'asm/expand/missing.oci.tar') -Destination (Join-Path $TestDrive 'asm/expand/out-missing') } | Should -Throw '*does not exist*'
+        $symlinkArchive = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/symlink.oci.tar') -Symlink
+        { Expand-SoveraignOciArchive -ArchivePath $symlinkArchive.Path -Destination (Join-Path $TestDrive 'asm/expand/out-symlink') } | Should -Throw '*unsupported type*'
+        $extraArchive = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/extra.oci.tar') -ExtraEntries @{ 'notes.txt' = [byte[]]@(1) }
+        { Expand-SoveraignOciArchive -ArchivePath $extraArchive.Path -Destination (Join-Path $TestDrive 'asm/expand/out-extra') } | Should -Throw "*Unexpected OCI archive entry 'notes.txt'*"
+        $dupArchive = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/dup.oci.tar') -DuplicateLayout
+        { Expand-SoveraignOciArchive -ArchivePath $dupArchive.Path -Destination (Join-Path $TestDrive 'asm/expand/out-dup') } | Should -Throw "*duplicate entry 'oci-layout'*"
+        $corruptArchive = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/corrupt.oci.tar') -CorruptBlobs @('amd64/layer')
+        { Expand-SoveraignOciArchive -ArchivePath $corruptArchive.Path -Destination (Join-Path $TestDrive 'asm/expand/out-corrupt') } | Should -Throw '*does not match its digest*'
+        $noLayoutArchive = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/nolayout.oci.tar') -NoLayout
+        { Expand-SoveraignOciArchive -ArchivePath $noLayoutArchive.Path -Destination (Join-Path $TestDrive 'asm/expand/out-nolayout') } | Should -Throw "*missing 'oci-layout' or 'index.json'*"
+        $noIndexArchive = New-TestOciArchive -Path (Join-Path $TestDrive 'asm/expand/noindex.oci.tar') -NoIndex
+        { Expand-SoveraignOciArchive -ArchivePath $noIndexArchive.Path -Destination (Join-Path $TestDrive 'asm/expand/out-noindex') } | Should -Throw "*missing 'oci-layout' or 'index.json'*"
     }
 
     It 'rejects wrong checksums, digests, and release annotations' {
@@ -1346,13 +1390,16 @@ Describe 'Approved publication lifecycle' {
             Mock Invoke-Skopeo -ModuleName SoveraignRelease {
                 $script:SkopeoCalls.Add($Arguments -join ' ')
                 $destination = $Arguments[4] -replace '^docker://', ''
-                if ($Arguments[3] -like 'oci-archive:*') {
-                    $entry = Get-TestPublishedEntry
-                    $script:Registry["$($script:Repo)@$($entry.Digest)"] = $entry
+                if ($Arguments[3] -notlike 'oci:*') {
+                    throw "Expected oci: layout transport, got '$($Arguments[3])'."
                 }
-                else {
-                    $entry = $script:Registry[$Arguments[3] -replace '^docker://', '']
+                $layoutSource = $Arguments[3].Substring(4)
+                $layoutDir = $layoutSource.Substring(0, $layoutSource.LastIndexOf(':'))
+                if (-not (Test-Path -LiteralPath (Join-Path $layoutDir 'index.json') -PathType Leaf)) {
+                    throw "Expanded OCI layout '$layoutDir' is missing index.json."
                 }
+                $entry = Get-TestPublishedEntry
+                $script:Registry["$($script:Repo)@$($entry.Digest)"] = $entry
                 $script:Registry[$destination] = $entry
                 , [byte[]]@()
             }
@@ -1366,8 +1413,13 @@ Describe 'Approved publication lifecycle' {
             $published = Invoke-SoveraignPublish -ResolvedDir $script:Resolved -ArtifactDir $script:Artifact -OutDir $script:Out -DockerConfigPath $script:DockerConfig
             @($published | ForEach-Object tag) | Should -Be @('0.1.0', '0.1', '0')
             @($published | ForEach-Object action) | Should -Be @('Publish', 'Publish', 'Publish')
-            $script:SkopeoCalls[0] | Should -Be "copy --all --preserve-digests oci-archive:$([IO.Path]::GetFullPath((Join-Path $script:Artifact 'soveraign.oci.tar'))):0.1.0 docker://$($script:Repo):0.1.0"
-            $script:SkopeoCalls[1] | Should -Be "copy --all --preserve-digests docker://$($script:Repo)@$($script:Record.indexDigest) docker://$($script:Repo):0.1"
+            $expectedLayoutPrefix = [regex]::Escape("copy --all --preserve-digests oci:$(Join-Path ([IO.Path]::GetFullPath($script:Artifact)) '.oci-layout-')")
+            ($script:SkopeoCalls[0] -cmatch "^${expectedLayoutPrefix}([0-9a-f]{32}):0\.1\.0 docker://$([regex]::Escape($script:Repo)):0\.1\.0$") | Should -BeTrue
+            $layoutId = $Matches[1]
+            $expectedLayoutSource = "oci:$(Join-Path ([IO.Path]::GetFullPath($script:Artifact)) ".oci-layout-$layoutId"):0.1.0"
+            $script:SkopeoCalls[1] | Should -Be "copy --all --preserve-digests $expectedLayoutSource docker://$($script:Repo):0.1"
+            $script:SkopeoCalls[2] | Should -Be "copy --all --preserve-digests $expectedLayoutSource docker://$($script:Repo):0"
+            @(Get-ChildItem -LiteralPath $script:Artifact -Directory -Force -Filter '.oci-layout-*').Count | Should -Be 0
             $outputs = Get-Content -LiteralPath $env:GITHUB_OUTPUT
             $outputs | Should -Contain "amd64-digest=$($script:Record.platforms[0].manifestDigest)"
             $predicateLine = @($outputs | Where-Object { $_ -like 'publication-predicate=*' })[0]
@@ -1408,10 +1460,11 @@ Describe 'Approved publication lifecycle' {
 
             Initialize-TestRegistry
             Mock Invoke-Skopeo -ModuleName SoveraignRelease { , [byte[]]@() }
-            { Publish-SoveraignImage -ArchivePath 'a' -Version '0.1.0' -IndexDigest $script:Record.indexDigest } | Should -Throw "*:0.1.0' does not reference the verified index*"
+            $archivePath = Join-Path $script:Artifact 'soveraign.oci.tar'
+            { Publish-SoveraignImage -ArchivePath $archivePath -Version '0.1.0' -IndexDigest $script:Record.indexDigest } | Should -Throw "*:0.1.0' does not reference the verified index*"
 
             $script:Registry["$($script:Repo):0.1.0"] = Get-TestPublishedEntry
-            { Publish-SoveraignImage -ArchivePath 'a' -Version '0.1.0' -IndexDigest $script:Record.indexDigest } | Should -Throw "*:0.1' does not reference the verified index*"
+            { Publish-SoveraignImage -ArchivePath $archivePath -Version '0.1.0' -IndexDigest $script:Record.indexDigest } | Should -Throw "*:0.1' does not reference the verified index*"
         }
 
         It 'refuses promotion without credentials or with a mismatched archive' {
