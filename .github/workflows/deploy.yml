@@ -1,9 +1,11 @@
 name: Deploy Docker Hub images
 
 # Approved publication: runs when a human publishes the draft GitHub Release, or via workflow_dispatch
-# from main to recover an interrupted publication. Promotes the exact verified OCI index from the
-# release run's retained artifact to Docker Hub without rebuilding, then attests and verifies it.
-# Expired or unavailable artifacts fail transparently; a verified release is never rebuilt.
+# from main to recover an interrupted publication. Reconstructs the exact verified OCI archive from the
+# release's durable assets, verifies it and its GitHub-signed build provenance from the originating
+# release.yml run, promotes it to Docker Hub without rebuilding, records publication evidence, and
+# verifies the result, including anonymous public pulls. Recovery never depends on Actions artifact
+# retention and never rebuilds a verified release.
 
 on:
   release:
@@ -11,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag to recover (reuses existing verified artifacts only)
+        description: Published release tag to recover (reuses its durable verified release assets only)
         required: true
         type: string
 
@@ -24,7 +26,7 @@ concurrency:
 
 jobs:
   resolve:
-    name: Resolve approved published release and its verified evidence
+    name: Resolve approved published release and its durable assets
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -42,7 +44,7 @@ jobs:
           ref: main
 
       - id: resolve
-        name: Resolve release identity, tag ancestry, release run, and artifact availability
+        name: Resolve release identity, tag ancestry, release run, and asset inventory
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,13 +68,14 @@ jobs:
           if-no-files-found: error
 
   verify:
-    name: Verify retained OCI release artifact
+    name: Reconstruct and verify the durable OCI release archive and its build provenance
     needs: [resolve]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: read
       actions: read
+      attestations: read
     steps:
       - name: Check out pinned deployment tooling
         uses: codebeltnet/git-checkout@v1
@@ -90,19 +93,13 @@ jobs:
           name: resolved-release
           path: resolved
 
-      - name: Download verified release artifact from the authoritative release run
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: soveraign-release
-          path: artifact
-          run-id: ${{ needs.resolve.outputs.run-id }}
-          github-token: ${{ github.token }}
-
-      - name: Re-verify archive integrity, platforms, SBOM, provenance, and release record
+      - name: Reconstruct archive from release assets and verify integrity, platforms, SBOM, and signed provenance
         shell: pwsh
-        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Verify -ResolvedDir resolved -ArtifactDir artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Restore -ResolvedDir resolved -ArtifactDir artifact
 
-      - name: Verify retained OCI archive with the Codebelt verifier
+      - name: Verify reconstructed OCI archive with the Codebelt verifier
         uses: codebeltnet/oci-artifact-verify@v1
         with:
           archive-path: ${{ github.workspace }}/artifact/soveraign.oci.tar
@@ -111,7 +108,7 @@ jobs:
           revision: ${{ needs.resolve.outputs.sha }}
 
   publish:
-    name: Promote verified OCI index to Docker Hub, attest, and verify
+    name: Promote verified OCI index to Docker Hub, record publication, and verify
     needs: [resolve, verify]
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -135,20 +132,18 @@ jobs:
           name: resolved-release
           path: resolved
 
-      - name: Download verified release artifact from the authoritative release run
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: soveraign-release
-          path: artifact
-          run-id: ${{ needs.resolve.outputs.run-id }}
-          github-token: ${{ github.token }}
+      - name: Reconstruct and re-verify the exact archive from durable release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Restore -ResolvedDir resolved -ArtifactDir artifact
 
       - name: Install Skopeo
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
 
       # Credentials stay in ~/.docker/config.json for every registry operation in this job (Skopeo
-      # promotion, actions/attest push-to-registry, and gh attestation verification) and are removed
-      # only by the final always() step.
+      # promotion, first-release repository resolution, actions/attest push-to-registry, and gh attestation
+      # verification) and are removed only by the final always() step.
       - name: Authenticate to Docker Hub
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -168,31 +163,20 @@ jobs:
           $env:REGISTRY_AUTH_FILE = Join-Path $HOME '.docker/config.json'
           ./scripts/Invoke-SoveraignRelease.ps1 -Command Publish -ResolvedDir resolved -ArtifactDir artifact -OutDir out
 
-      - name: Attest build provenance for the multi-architecture OCI index
+      # Publication evidence, not build provenance: build provenance was signed by release.yml for the tagged
+      # commit and is verified above. This in-toto release attestation records that deploy.yml published the
+      # verified index to Docker Hub and is stored in Docker Hub (OCI referrers) and GitHub.
+      - name: Attest Docker Hub publication of the verified OCI index
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE_REPOSITORY }}
           subject-digest: ${{ steps.publish.outputs.index-digest }}
+          predicate-type: https://in-toto.io/attestation/release/v0.1
+          predicate-path: ${{ steps.publish.outputs.publication-predicate }}
           push-to-registry: true
           create-storage-record: false
 
-      - name: Attest build provenance for the linux/amd64 image manifest
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE_REPOSITORY }}
-          subject-digest: ${{ steps.publish.outputs.amd64-digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-      - name: Attest build provenance for the linux/arm64 image manifest
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE_REPOSITORY }}
-          subject-digest: ${{ steps.publish.outputs.arm64-digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-      - name: Verify published manifests, platforms, digests, and attestations
+      - name: Verify published manifests, public pulls, build provenance, and publication evidence
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

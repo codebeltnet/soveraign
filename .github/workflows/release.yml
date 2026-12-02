@@ -1,8 +1,10 @@
 name: Release Flow
 
 # Tagged release: validate the tag against MinVer, build each architecture once on its native runner,
-# verify the exact OCI content, assemble one multi-architecture OCI index without rebuilding, retain the
-# verified evidence as temporary GitHub Actions artifacts, and create or reconcile a draft GitHub Release.
+# verify the exact OCI content, assemble one multi-architecture OCI index without rebuilding, sign its
+# build provenance from this originating run, and attach the verified OCI archive (split below GitHub's
+# per-file limit) and its evidence durably to a draft GitHub Release. Temporary Actions artifacts only
+# carry outputs between jobs and are removed once the draft's attachments are verified.
 # No registry credentials are available here; publication happens only in deploy.yml after human approval.
 
 on:
@@ -68,10 +70,16 @@ jobs:
       runtime-smoke-targets: 'codex,claude,antigravity,opencode,copilot,freebuff'
 
   assemble:
-    name: Assemble and verify multi-architecture OCI index without rebuilding
+    name: Assemble, verify, and sign build provenance for the multi-architecture OCI index
     needs: [validate, containers]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      IMAGE_REPOSITORY: docker.io/codebeltnet/soveraign
     steps:
       - name: Check out tagged commit
         uses: codebeltnet/git-checkout@v1
@@ -88,6 +96,12 @@ jobs:
         with:
           pattern: soveraign-native-*
           path: inputs
+
+      - name: Free runner disk space for the release archive and its pieces
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - id: assemble
         name: Assemble exact native-verified AMD64 and ARM64 content into one OCI index
@@ -111,53 +125,84 @@ jobs:
           VERIFIED_DIGEST: ${{ steps.verify_oci.outputs.digest }}
         run: test "$ASSEMBLED_DIGEST" = "$VERIFIED_DIGEST"
 
-      - name: Retain verified OCI archive and release evidence for approved publication
+      - name: Split verified OCI archive below GitHub's per-file limit and record every piece
+        shell: pwsh
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Split -OutDir out -AssetsDir assets
+
+      # Build provenance is signed here, by the run that built, tested, and assembled the release, for the exact
+      # tag and commit. The OCI index binds both platform manifests and their BuildKit attestation manifests,
+      # which in turn bind the complete embedded SPDX SBOM and SLSA provenance layers, all by digest.
+      - name: Sign build provenance for the multi-architecture OCI index
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.index-digest }}
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Sign build provenance for the linux/amd64 image manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.amd64-digest }}
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Sign build provenance for the linux/arm64 image manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.arm64-digest }}
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Verify signed build provenance against the verified OCI content and this release run
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command VerifyProvenance -ArchivePath out/soveraign.oci.tar -AssetsDir assets
+
+      - name: Carry durable release assets to the draft release job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: soveraign-release
-          path: |
-            out/soveraign.oci.tar
-            out/soveraign.oci.tar.sha256
-            out/soveraign-release.json
-            out/soveraign.amd64.spdx.json
-            out/soveraign.arm64.spdx.json
+          name: soveraign-release-assets
+          path: assets/*
           compression-level: 0
           if-no-files-found: error
-          retention-days: 30
-
-      - name: Stage lightweight release evidence for the draft GitHub Release
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: soveraign-release-evidence
-          path: |
-            out/soveraign.oci.tar.sha256
-            out/soveraign-release.json
-            out/soveraign.amd64.spdx.json
-            out/soveraign.arm64.spdx.json
-          if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
 
   draft-release:
-    name: Create or reconcile draft GitHub Release
+    name: Create or reconcile draft GitHub Release with durable OCI assets
     needs: [validate, assemble]
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
+      actions: write
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Check out tagged commit
         uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
 
-      - name: Download verified release evidence
+      - name: Download verified release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: soveraign-release-evidence
+          name: soveraign-release-assets
           path: release
 
-      - name: Create or reconcile the draft and verify attached evidence
+      - name: Attach durable OCI assets to the draft and verify every attachment by size and digest
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: ./scripts/Invoke-SoveraignRelease.ps1 -Command DraftRelease -AssetsDir release
+
+      - name: Remove transient workflow artifacts after durable verification
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].id' |
+            while read -r artifact_id; do
+              gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$artifact_id"
+            done
