@@ -386,7 +386,25 @@ Describe 'Process, GitHub, and registry primitives' {
             $null = Invoke-Skopeo -Arguments @('copy')
             Should -Invoke Write-Host -ModuleName SoveraignRelease -Times 1 -Exactly
             Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'denied' }
-            { Invoke-Skopeo -Arguments @('copy') } | Should -Throw '*skopeo copy failed (exit 1): denied*'
+            { Invoke-Skopeo -Arguments @('copy') } | Should -Throw '*skopeo copy failed (exit 1; registry authentication or authorization failure): denied*'
+            Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'toomanyrequests: rate limit' }
+            { Invoke-Skopeo -Arguments @('copy') } | Should -Throw '*transient registry error*re-run the deployment job*'
+            Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'odd' }
+            { Invoke-Skopeo -Arguments @('copy') } | Should -Throw '*unclassified registry error*'
+        }
+
+        It 'classifies registry failures: <Message>' -ForEach @(
+            @{ Message = 'reading manifest 1 in x: manifest unknown'; Kind = 'Missing' }
+            @{ Message = 'NAME_UNKNOWN: repository name not known to registry'; Kind = 'Missing' }
+            @{ Message = 'toomanyrequests: You have reached your pull rate limit'; Kind = 'Transient' }
+            @{ Message = 'received unexpected HTTP status: 503 Service Unavailable'; Kind = 'Transient' }
+            @{ Message = 'dial tcp: i/o timeout'; Kind = 'Transient' }
+            @{ Message = 'reading manifest 1 in x: requested access to the resource is denied'; Kind = 'Denied' }
+            @{ Message = 'unauthorized: authentication required'; Kind = 'Denied' }
+            @{ Message = 'something else'; Kind = 'Unknown' }
+            @{ Message = ''; Kind = 'Unknown' }
+        ) {
+            Get-SoveraignRegistryFailureKind -Message $Message | Should -Be $Kind
         }
 
         It 'computes the digest of the exact raw manifest bytes' {
@@ -400,7 +418,140 @@ Describe 'Process, GitHub, and registry primitives' {
             Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'reading manifest 9 in x: manifest unknown' }
             Get-SoveraignRegistryManifest -Reference 'x:9' | Should -BeNullOrEmpty
             Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'unauthorized: authentication required' }
-            { Get-SoveraignRegistryManifest -Reference 'x:9' } | Should -Throw '*failing closed*'
+            { Get-SoveraignRegistryManifest -Reference 'quay.io/a/b:9' } | Should -Throw '*registry authentication or authorization failure); failing closed*'
+            Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'toomanyrequests' }
+            { Get-SoveraignRegistryManifest -Reference "$($script:Repo):9" } | Should -Throw '*transient registry error*failing closed*'
+        }
+
+        It 'resolves Docker Hub denials before treating a repository as absent' {
+            Mock Invoke-SoveraignNativeCommand -ModuleName SoveraignRelease { New-TestNativeResult -ExitCode 1 -StdErr 'reading manifest 0.1.0 in docker.io/codebeltnet/soveraign: requested access to the resource is denied' }
+            Mock Resolve-SoveraignDockerHubDenial -ModuleName SoveraignRelease { 'Missing' }
+            Get-SoveraignRegistryManifest -Reference "$($script:Repo):0.1.0" | Should -BeNullOrEmpty
+            Get-SoveraignRegistryManifest -Reference "$($script:Repo)@sha256:$('a' * 64)" | Should -BeNullOrEmpty
+            Should -Invoke Resolve-SoveraignDockerHubDenial -ModuleName SoveraignRelease -Times 2 -Exactly -ParameterFilter { $Repository -ceq 'codebeltnet/soveraign' }
+            Mock Resolve-SoveraignDockerHubDenial -ModuleName SoveraignRelease { throw 'Docker Hub authorization failure' }
+            { Get-SoveraignRegistryManifest -Reference "$($script:Repo):0.1.0" } | Should -Throw '*authorization failure*'
+        }
+    }
+
+    Context 'HTTP requests' {
+        It 'returns status codes and exact bodies, and reports network failures as status 0' {
+            $listener = [System.Net.HttpListener]::new()
+            $port = Get-Random -Minimum 20000 -Maximum 40000
+            $listener.Prefixes.Add("http://localhost:$port/")
+            $listener.Start()
+            try {
+                $job = Start-ThreadJob -ArgumentList $listener -ScriptBlock {
+                    param($l)
+                    $context = $l.GetContext()
+                    $body = [System.Text.Encoding]::UTF8.GetBytes("auth=$($context.Request.Headers['Authorization'])")
+                    $context.Response.StatusCode = 404
+                    $context.Response.OutputStream.Write($body, 0, $body.Length)
+                    $context.Response.Close()
+                }
+                $response = Invoke-SoveraignHttpRequest -Uri "http://localhost:$port/v2/" -Headers @{ Authorization = 'Bearer t' }
+                $null = $job | Wait-Job -Timeout 30
+                $response.StatusCode | Should -Be 404
+                [System.Text.Encoding]::UTF8.GetString($response.Content) | Should -Be 'auth=Bearer t'
+            }
+            finally {
+                $listener.Stop()
+                $listener.Close()
+            }
+            $failure = Invoke-SoveraignHttpRequest -Uri "http://localhost:$port/"
+            $failure.StatusCode | Should -Be 0
+            $failure.Error | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context 'Docker Hub first release and public distribution' {
+        BeforeAll {
+            function New-TestJwt {
+                param([object[]] $Access)
+                $payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -Depth 10 -InputObject @{ access = $Access }))).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+                "eyJhbGciOiJub25lIn0.$payload.sig"
+            }
+            function New-TestHttp {
+                param([int] $Status, [string] $Body = '')
+                [pscustomobject]@{ StatusCode = $Status; Content = [System.Text.Encoding]::UTF8.GetBytes($Body); Error = '' }
+            }
+            function New-TestTokenResponse {
+                param([string[]] $Actions, [string] $Name = 'codebeltnet/soveraign')
+                $access = @(@{ type = 'repository'; name = $Name; actions = $Actions }, 'noise')
+                New-TestHttp 200 (ConvertTo-Json -Compress -InputObject @{ token = (New-TestJwt -Access $access) })
+            }
+        }
+
+        BeforeEach {
+            Mock Write-Host -ModuleName SoveraignRelease {}
+            $script:DockerConfig = Join-Path $TestDrive 'hub-config.json'
+            '{"auths":{"https://index.docker.io/v1/":{"auth":"dTpw"}}}' | Set-Content -LiteralPath $script:DockerConfig
+            $script:Http = @{ Token = (New-TestTokenResponse -Actions @('pull', 'push')); Probe = (New-TestHttp 404 '{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known to registry"}]}') }
+            $script:HttpCalls = [System.Collections.Generic.List[object]]::new()
+            Mock Invoke-SoveraignHttpRequest -ModuleName SoveraignRelease {
+                $script:HttpCalls.Add([pscustomobject]@{ Uri = $Uri; Headers = $Headers })
+                if ($Uri -like 'https://auth.docker.io/token*') { return $script:Http.Token }
+                return $script:Http.Probe
+            }
+        }
+
+        It 'identifies a nonexistent repository as a legitimate first release using only the publication credentials' {
+            Resolve-SoveraignDockerHubDenial -Repository 'codebeltnet/soveraign' -ConfigPath $script:DockerConfig | Should -Be 'Missing'
+            $script:HttpCalls[0].Uri | Should -Be 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:codebeltnet/soveraign:pull,push'
+            $script:HttpCalls[0].Headers['Authorization'] | Should -Be 'Basic dTpw'
+            $script:HttpCalls[1].Uri | Should -Be 'https://registry-1.docker.io/v2/codebeltnet/soveraign/tags/list'
+            $script:HttpCalls[1].Headers['Authorization'] | Should -BeLike 'Bearer eyJ*'
+        }
+
+        It 'distinguishes authentication, authorization, and transient failures from a missing repository: <Name>' -ForEach @(
+            @{ Name = 'rejected credentials'; Change = { $script:Http.Token = New-TestHttp 401 }; Expected = '*authentication failure*HTTP 401*' }
+            @{ Name = 'token rate limit'; Change = { $script:Http.Token = New-TestHttp 429 }; Expected = '*token service is unavailable (HTTP 429)*transient*' }
+            @{ Name = 'token network failure'; Change = { $script:Http.Token = [pscustomobject]@{ StatusCode = 0; Content = [byte[]]@(); Error = 'no such host' } }; Expected = '*(HTTP 0: no such host)*transient*' }
+            @{ Name = 'token unexpected status'; Change = { $script:Http.Token = New-TestHttp 400 }; Expected = '*returned HTTP 400*failing closed*' }
+            @{ Name = 'malformed token'; Change = { $script:Http.Token = New-TestHttp 200 '{"token":"abc"}' }; Expected = '*malformed registry token*' }
+            @{ Name = 'no push grant'; Change = { $script:Http.Token = New-TestTokenResponse -Actions @('pull') }; Expected = "*authorization failure*not permitted to push*granted: 'pull'*" }
+            @{ Name = 'grant for another repository'; Change = { $script:Http.Token = New-TestTokenResponse -Actions @('pull', 'push') -Name 'codebeltnet/other' }; Expected = "*not permitted to push*granted: ''*" }
+            @{ Name = 'existing repository'; Change = { $script:Http.Probe = New-TestHttp 200 '{"tags":[]}' }; Expected = '*answered HTTP 200*cannot prove it is absent*' }
+            @{ Name = 'unexplained 404'; Change = { $script:Http.Probe = New-TestHttp 404 'nope' }; Expected = '*answered HTTP 404*failing closed*' }
+            @{ Name = 'registry refusal'; Change = { $script:Http.Probe = New-TestHttp 403 }; Expected = '*authorization failure*HTTP 403*' }
+            @{ Name = 'registry outage'; Change = { $script:Http.Probe = New-TestHttp 502 }; Expected = '*unavailable (HTTP 502)*transient*' }
+        ) {
+            & $Change
+            { Resolve-SoveraignDockerHubDenial -Repository 'codebeltnet/soveraign' -ConfigPath $script:DockerConfig } | Should -Throw $Expected
+        }
+
+        It 'requires the inline publication credential, which defaults to the Docker login configuration' {
+            { Resolve-SoveraignDockerHubDenial -Repository 'codebeltnet/soveraign' -ConfigPath (Join-Path $TestDrive 'none.json') } | Should -Throw '*credentials are not available*'
+            Mock Get-SoveraignDockerConfigPath -ModuleName SoveraignRelease { $script:DockerConfig }
+            Resolve-SoveraignDockerHubDenial -Repository 'codebeltnet/soveraign' | Should -Be 'Missing'
+        }
+
+        It 'verifies anonymous public pulls of the exact tag' {
+            $index = '{"mediaType":"application/vnd.oci.image.index.v1+json"}'
+            $script:Http.Token = New-TestTokenResponse -Actions @('pull')
+            $script:Http.Probe = New-TestHttp 200 $index
+            Assert-SoveraignPublicDistribution -Repository $script:Repo -Tag '0.1.0' -ExpectedDigest (Get-TestDigest (ConvertTo-TestBytes $index))
+            $script:HttpCalls[0].Uri | Should -Be 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:codebeltnet/soveraign:pull'
+            $script:HttpCalls[0].Headers.ContainsKey('Authorization') | Should -BeFalse
+            $script:HttpCalls[1].Uri | Should -Be 'https://registry-1.docker.io/v2/codebeltnet/soveraign/manifests/0.1.0'
+            $script:HttpCalls[1].Headers['Accept'] | Should -Match 'application/vnd\.oci\.image\.index\.v1\+json'
+        }
+
+        It 'refuses non-public or inconsistent distribution: <Name>' -ForEach @(
+            @{ Name = 'private repository'; Change = { $script:Http.Token = New-TestTokenResponse -Actions @() }; Expected = "*not anonymously pullable*inherit the namespace's default visibility*" }
+            @{ Name = 'refused manifest'; Change = { $script:Http.Probe = New-TestHttp 401 }; Expected = '*not anonymously pullable (HTTP 401)*' }
+            @{ Name = 'registry outage'; Change = { $script:Http.Probe = New-TestHttp 503 }; Expected = '*transient registry error*' }
+            @{ Name = 'missing tag'; Change = { $script:Http.Probe = New-TestHttp 404 }; Expected = '*HTTP 404; public distribution is not verified*' }
+            @{ Name = 'different content'; Change = { $script:Http.Probe = New-TestHttp 200 '{}' }; Expected = '*not the verified*' }
+        ) {
+            $script:Http.Token = New-TestTokenResponse -Actions @('pull')
+            $script:Http.Probe = New-TestHttp 200 '{"a":1}'
+            & $Change
+            { Assert-SoveraignPublicDistribution -Repository $script:Repo -Tag '0.1.0' -ExpectedDigest (Get-TestDigest (ConvertTo-TestBytes '{"a":1}')) } | Should -Throw $Expected
+        }
+
+        It 'verifies public distribution only for Docker Hub' {
+            { Assert-SoveraignPublicDistribution -Repository 'quay.io/a/b' -Tag '1' -ExpectedDigest 'x' } | Should -Throw '*only be verified for Docker Hub*'
         }
     }
 
@@ -409,6 +560,8 @@ Describe 'Process, GitHub, and registry primitives' {
             $path = Join-Path $TestDrive 'docker-ok.json'
             '{"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcjpwYXNz"}}}' | Set-Content -LiteralPath $path
             Assert-SoveraignDockerHubCredential -ConfigPath $path | Should -Be 'https://index.docker.io/v1/'
+            Mock Get-SoveraignDockerConfigPath -ModuleName SoveraignRelease { $path }.GetNewClosure()
+            InModuleScope SoveraignRelease { Get-SoveraignDockerHubBasicAuth } | Should -Be 'dXNlcjpwYXNz'
         }
 
         It 'rejects missing, foreign, credential-store-only, and malformed configurations' -ForEach @(
@@ -702,8 +855,66 @@ Describe 'Tagged release lifecycle' {
                 Test-Path -LiteralPath (Join-Path $script:Out $name) | Should -BeTrue
             }
             Get-Content -LiteralPath $env:GITHUB_OUTPUT | Should -Contain "index-digest=$($record.indexDigest)"
+            Get-Content -LiteralPath $env:GITHUB_OUTPUT | Should -Contain "amd64-digest=$($record.platforms[0].manifestDigest)"
+            Get-Content -LiteralPath $env:GITHUB_OUTPUT | Should -Contain "arm64-digest=$($record.platforms[1].manifestDigest)"
             Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Raw | Should -Match '`0.1.0`, `0.1`, `0`'
-            Assert-SoveraignReleaseRecord -Record (ConvertFrom-Json (Get-Content -LiteralPath (Join-Path $script:Out 'soveraign-release.json') -Raw) -AsHashtable) -Tag 'v0.1.0' -Commit $script:Rev
+            $record.platforms[0].sbomDigest | Should -Match '^sha256:[0-9a-f]{64}$'
+            $record.platforms[0].provenanceDigest | Should -Match '^sha256:[0-9a-f]{64}$'
+            $record.Contains('releaseArtifact') | Should -BeFalse
+            # The assembled record is completed by Split, which records the durable archive pieces.
+            { Assert-SoveraignReleaseRecord -Record (ConvertFrom-Json (Get-Content -LiteralPath (Join-Path $script:Out 'soveraign-release.json') -Raw) -AsHashtable) -Tag 'v0.1.0' -Commit $script:Rev } | Should -Throw '*(pieces)*'
+        }
+
+        It 'splits the verified archive into durable release assets below the per-file limit' {
+            $record = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Out -Revision $script:Rev -RunId '777' -RunAttempt '1'
+            $assets = Join-Path $script:Out 'assets'
+            $split = Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir $assets -PartSizeBytes 4096
+            $pieces = @($split['pieces'])
+            $pieces.Count | Should -BeGreaterThan 1
+            $pieces[0]['name'] | Should -Be 'soveraign.oci.part000'
+            ($pieces | ForEach-Object { $_['bytes'] } | Measure-Object -Sum).Sum | Should -Be $record.archive.bytes
+            @($pieces | Select-Object -SkipLast 1 | Where-Object { $_['bytes'] -ne 4096 }).Count | Should -Be 0
+            Assert-SoveraignReleaseRecord -Record $split -Tag 'v0.1.0' -Commit $script:Rev
+            @(Get-ChildItem -LiteralPath $assets -File | ForEach-Object Name | Sort-Object) | Should -Be @(Get-SoveraignReleaseAssetNames -Record $split | Sort-Object)
+
+            # Concatenating the pieces reproduces the exact verified archive.
+            $joined = [System.IO.MemoryStream]::new()
+            foreach ($piece in $pieces) {
+                $bytes = [System.IO.File]::ReadAllBytes((Join-Path $assets $piece['name']))
+                (Get-TestDigest $bytes) | Should -Be "sha256:$($piece['sha256'])"
+                $joined.Write($bytes, 0, $bytes.Length)
+            }
+            (Get-TestDigest $joined.ToArray()) | Should -Be "sha256:$($record.archive.sha256)"
+
+            # A part size that divides the archive exactly yields no empty trailing piece.
+            $exact = Split-SoveraignReleaseArchive -ArchivePath (Join-Path $script:Out 'soveraign.oci.tar') -Destination (Join-Path $TestDrive "exact-$([guid]::NewGuid().ToString('N'))") -PartSize $record.archive.bytes
+            @($exact).Count | Should -Be 1
+        }
+
+        It 'refuses to split unverified archives, into used directories, or above the per-file limit' {
+            $null = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Out -Revision $script:Rev -RunId '777' -RunAttempt '1'
+            $used = Join-Path $TestDrive "used-$([guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $used | Out-Null
+            'x' | Set-Content -LiteralPath (Join-Path $used 'stale')
+            { Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir $used } | Should -Throw '*must be empty*'
+            { Split-SoveraignReleaseArchive -ArchivePath (Join-Path $script:Out 'soveraign.oci.tar') -Destination $used -PartSize 2GB } | Should -Throw "*below GitHub's*"
+            { Split-SoveraignReleaseArchive -ArchivePath (Join-Path $script:Out 'soveraign.oci.tar') -Destination $used -PartSize 0 } | Should -Throw '*must be positive*'
+            'tampered' | Set-Content -LiteralPath (Join-Path $script:Out 'soveraign.oci.tar')
+            { Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir (Join-Path $script:Out 'assets') } | Should -Throw '*does not match its release record*'
+        }
+
+        It 'rejects malformed piece inventories: <Name>' -ForEach @(
+            @{ Name = 'no pieces'; Change = { param($r) $r['pieces'] = @() } }
+            @{ Name = 'misnumbered piece'; Change = { param($r) $r['pieces'][0]['name'] = 'soveraign.oci.part001' } }
+            @{ Name = 'bad checksum'; Change = { param($r) $r['pieces'][0]['sha256'] = 'x' } }
+            @{ Name = 'oversized piece'; Change = { param($r) $r['pieces'][0]['bytes'] = 3GB } }
+            @{ Name = 'size mismatch'; Change = { param($r) $r['pieces'][0]['bytes'] = 1 } }
+            @{ Name = 'malformed piece'; Change = { param($r) $r['pieces'] = @('x') } }
+        ) {
+            $null = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Out -Revision $script:Rev -RunId '777' -RunAttempt '1'
+            $split = Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir (Join-Path $script:Out 'assets') -PartSizeBytes 4096
+            & $Change $split
+            { Assert-SoveraignReleaseRecord -Record $split -Tag 'v0.1.0' -Commit $script:Rev } | Should -Throw '*(pieces)*'
         }
 
         It 'requires run identity and a full revision' {
@@ -735,9 +946,18 @@ Describe 'Tagged release lifecycle' {
 
     Context 'Draft GitHub Release reconciliation' {
         BeforeAll {
-            $script:Assets = Join-Path $TestDrive 'assets'
-            New-Item -ItemType Directory -Path $script:Assets -Force | Out-Null
-            foreach ($name in Get-SoveraignReleaseAssetNames) { "content of $name" | Set-Content -LiteralPath (Join-Path $script:Assets $name) }
+            Mock Write-Host -ModuleName SoveraignRelease {}
+            Remove-Item Env:GITHUB_OUTPUT, Env:GITHUB_STEP_SUMMARY -ErrorAction SilentlyContinue
+            $script:DraftAssets = @{}
+            foreach ($version in '0.1.0', '0.2.0-rc.1') {
+                $inputs = Join-Path $TestDrive "draft-inputs-$version"
+                $out = Join-Path $TestDrive "draft-out-$version"
+                New-TestNativeInputs -Root $inputs -Version $version
+                $null = Invoke-SoveraignAssemble -Tag "v$version" -InputsDir $inputs -OutDir $out -Revision $script:Rev -RunId '777' -RunAttempt '1'
+                $null = Invoke-SoveraignSplit -OutDir $out -AssetsDir (Join-Path $out 'assets') -PartSizeBytes 4096
+                $script:DraftAssets["v$version"] = Join-Path $out 'assets'
+            }
+            $script:Assets = $script:DraftAssets['v0.1.0']
 
             function Get-TestAssetState {
                 @(Get-ChildItem -LiteralPath $script:Assets -File | ForEach-Object {
@@ -768,28 +988,42 @@ Describe 'Tagged release lifecycle' {
             }
         }
 
-        It 'creates a new draft with verified evidence' -ForEach @(@{ Tag = 'v0.1.0'; Pre = $false }, @{ Tag = 'v0.2.0-rc.1'; Pre = $true }) {
-            Invoke-SoveraignDraftRelease -Tag $Tag -AssetsDir $script:Assets -Repository 'codebeltnet/soveraign'
-            $script:GhCalls[0] | Should -Match "^release create $([regex]::Escape($Tag)) .* --verify-tag --draft --generate-notes"
+        AfterEach { $script:Assets = $script:DraftAssets['v0.1.0'] }
+
+        It 'creates a new draft with every durable OCI asset' -ForEach @(@{ Tag = 'v0.1.0'; Pre = $false }, @{ Tag = 'v0.2.0-rc.1'; Pre = $true }) {
+            $script:Assets = $script:DraftAssets[$Tag]
+            $env:GITHUB_STEP_SUMMARY = Join-Path $TestDrive "draft-summary-$([guid]::NewGuid().ToString('N')).md"
+            Invoke-SoveraignDraftRelease -Tag $Tag -AssetsDir $script:Assets -Repository 'codebeltnet/soveraign' -Revision $script:Rev
+            $script:GhCalls[0] | Should -Match "^release create $([regex]::Escape($Tag)) .*soveraign\.oci\.part000.* --verify-tag --draft --generate-notes"
             ($script:GhCalls[0] -match '--prerelease') | Should -Be $Pre
+            Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Raw | Should -Match 'Verified OCI archive: \d+ piece\(s\)'
         }
 
         It 'reconciles an existing draft from an earlier attempt' {
             $script:ReleaseState = @(@{ id = 7; tag_name = 'v0.1.0'; draft = $true; prerelease = $true; assets = @(@{ id = 99; name = 'stale.txt'; size = 1; digest = 'sha256:x' }) })
-            Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'codebeltnet/soveraign'
+            Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'codebeltnet/soveraign' -Revision $script:Rev
             $script:GhCalls[0] | Should -Match '^release upload v0.1.0 .* --clobber$'
             $script:ApiCalls | Should -Contain 'DELETE repos/codebeltnet/soveraign/releases/assets/99 '
             $script:ApiCalls | Should -Contain 'PATCH repos/codebeltnet/soveraign/releases/7 prerelease=false'
         }
 
-        It 'refuses published releases, ambiguous releases, and incomplete evidence' {
+        It 'refuses published releases, ambiguous releases, and incomplete or altered assets' {
             $script:ReleaseState = @(@{ id = 1; tag_name = 'v0.1.0'; draft = $false; prerelease = $false; assets = @() })
-            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' } | Should -Throw '*already published*'
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' -Revision $script:Rev } | Should -Throw '*already published*'
             $script:ReleaseState = @(@{ tag_name = 'v0.1.0' }, @{ tag_name = 'v0.1.0' }, $null)
-            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' } | Should -Throw '*manual reconciliation*'
-            $empty = Join-Path $TestDrive 'empty-assets'
-            New-Item -ItemType Directory -Path $empty -Force | Out-Null
-            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $empty -Repository 'r' } | Should -Throw '*must contain exactly*'
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' -Revision $script:Rev } | Should -Throw '*manual reconciliation*'
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' -Revision $script:OtherRev } | Should -Throw '*(sourceCommit)*'
+
+            $incomplete = Join-Path $TestDrive "incomplete-$([guid]::NewGuid().ToString('N'))"
+            Copy-Item -LiteralPath $script:Assets -Destination $incomplete -Recurse
+            Remove-Item -LiteralPath (Join-Path $incomplete 'soveraign.oci.part001')
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $incomplete -Repository 'r' -Revision $script:Rev } | Should -Throw '*must contain exactly*'
+
+            $altered = Join-Path $TestDrive "altered-$([guid]::NewGuid().ToString('N'))"
+            Copy-Item -LiteralPath $script:Assets -Destination $altered -Recurse
+            'tampered' | Set-Content -LiteralPath (Join-Path $altered 'soveraign.oci.part001')
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $altered -Repository 'r' -Revision $script:Rev } | Should -Throw "*piece 'soveraign.oci.part001' does not match the release record*"
+            $script:GhCalls.Count | Should -Be 0
         }
 
         It 'fails when the attached draft does not match the evidence: <Name>' -ForEach @(
@@ -802,7 +1036,7 @@ Describe 'Tagged release lifecycle' {
                 $script:ReleaseState = @(@{ id = 1; tag_name = 'v0.1.0'; draft = $true; prerelease = $false; assets = (Get-TestAssetState) })
                 & $Mutation
             }
-            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' } | Should -Throw $Expected
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $script:Assets -Repository 'r' -Revision $script:Rev } | Should -Throw $Expected
         }
     }
 }
@@ -812,25 +1046,50 @@ Describe 'Approved publication lifecycle' {
         Mock Write-Host -ModuleName SoveraignRelease {}
         $script:Inputs = Join-Path $TestDrive 'pub-inputs'
         New-TestNativeInputs -Root $script:Inputs
-        $script:Artifact = Join-Path $TestDrive 'artifact'
+        $script:Assembled = Join-Path $TestDrive 'pub-assembled'
+        $script:Assets = Join-Path $TestDrive 'pub-assets'
         Remove-Item Env:GITHUB_STEP_SUMMARY -ErrorAction SilentlyContinue
         $env:GITHUB_OUTPUT = Join-Path $TestDrive 'pub-output.txt'
-        $script:Record = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Artifact -Revision $script:Rev -RunId '777' -RunAttempt '1'
-        $script:RecordPath = Join-Path $script:Artifact 'soveraign-release.json'
+        $null = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Assembled -Revision $script:Rev -RunId '777' -RunAttempt '1'
+        $script:Record = Invoke-SoveraignSplit -OutDir $script:Assembled -AssetsDir $script:Assets -PartSizeBytes 4096
+        $script:RecordPath = Join-Path $script:Assets 'soveraign-release.json'
         $script:RecordDigest = 'sha256:' + (Get-FileHash -LiteralPath $script:RecordPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $archive = Read-SoveraignOciArchive -Path (Join-Path $script:Artifact 'soveraign.oci.tar')
+        $archive = Read-SoveraignOciArchive -Path (Join-Path $script:Assembled 'soveraign.oci.tar')
         $script:IndexDocument = ConvertFrom-Json ([System.Text.Encoding]::UTF8.GetString($archive.Blobs[$script:Record.indexDigest].Content)) -AsHashtable
         $script:EventPath = Join-Path $TestDrive 'event.json'
 
+        function Get-TestReleaseAssets {
+            @(Get-ChildItem -LiteralPath $script:Assets -File | Sort-Object Name | ForEach-Object {
+                    @{ id = $_.Name.GetHashCode(); name = $_.Name; size = $_.Length; digest = 'sha256:' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+                })
+        }
+
+        function Get-TestReleaseAsset {
+            param([string] $Name)
+            @($script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']['assets'] | Where-Object { $_['name'] -eq $Name })[0]
+        }
+
+        function New-TestProvenanceJson {
+            param([string] $Digest, [string] $RunId = '777', [string] $Name = $script:Repo)
+            ConvertTo-Json -Depth 20 -InputObject @(
+                @{
+                    verificationResult = @{
+                        statement = @{ subject = @(@{ name = $Name; digest = @{ sha256 = $Digest.Substring(7) } }) }
+                        signature = @{ certificate = @{ runInvocationURI = "https://github.com/codebeltnet/soveraign/actions/runs/$RunId/attempts/1" } }
+                    }
+                })
+        }
+
         function Reset-TestGitHub {
             $script:Api = @{
-                'repos/codebeltnet/soveraign/releases/tags/v0.1.0'                                    = @{ id = 11; draft = $false; prerelease = $false; published_at = '2026-12-02T00:00:00Z'; assets = @(@{ name = 'soveraign-release.json'; digest = $script:RecordDigest; size = (Get-Item $script:RecordPath).Length }) }
-                'repos/codebeltnet/soveraign/commits/v0.1.0'                                          = @{ sha = $script:Rev }
-                "repos/codebeltnet/soveraign/compare/$($script:Rev)...main"                            = @{ status = 'identical' }
-                'repos/codebeltnet/soveraign/actions/runs/777'                                         = @{ path = '.github/workflows/release.yml'; event = 'push'; head_sha = $script:Rev; head_branch = 'v0.1.0'; status = 'completed'; conclusion = 'success' }
-                'repos/codebeltnet/soveraign/actions/runs/777/artifacts?name=soveraign-release'        = @{ artifacts = @(@{ id = 5; name = 'soveraign-release'; expired = $false }) }
+                'repos/codebeltnet/soveraign/releases/tags/v0.1.0'           = @{ id = 11; draft = $false; prerelease = $false; published_at = '2026-12-02T00:00:00Z'; assets = (Get-TestReleaseAssets) }
+                'repos/codebeltnet/soveraign/commits/v0.1.0'                 = @{ sha = $script:Rev }
+                "repos/codebeltnet/soveraign/compare/$($script:Rev)...main"   = @{ status = 'identical' }
+                'repos/codebeltnet/soveraign/actions/runs/777'                = @{ path = '.github/workflows/release.yml'; event = 'push'; head_sha = $script:Rev; head_branch = 'v0.1.0'; status = 'completed'; conclusion = 'success' }
             }
             '{"action":"published","release":{"id":11,"tag_name":"v0.1.0"}}' | Set-Content -LiteralPath $script:EventPath
+            $script:Downloads = @{}
+            $script:ProvenanceRunId = '777'
         }
 
         function Invoke-TestResolve {
@@ -838,6 +1097,23 @@ Describe 'Approved publication lifecycle' {
             $dir = Join-Path $TestDrive "resolved-$([guid]::NewGuid().ToString('N'))"
             $null = Invoke-SoveraignResolve -Tag 'v0.1.0' -ResolvedDir $dir -Repository $Repository -EventName $EventName -EventPath $script:EventPath -Ref $Ref
             $dir
+        }
+
+        function Invoke-TestRestore {
+            param([string] $ResolvedDir = (Invoke-TestResolve))
+            $dir = Join-Path $TestDrive "artifact-$([guid]::NewGuid().ToString('N'))"
+            $null = Invoke-SoveraignRestore -ResolvedDir $ResolvedDir -ArtifactDir $dir -Repository 'codebeltnet/soveraign'
+            $dir
+        }
+
+        function Edit-TestRecord {
+            # Rewrites the release record consistently in the resolved identity and the restored artifact directory.
+            param([string] $ResolvedDir, [string] $ArtifactDir, [scriptblock] $Change)
+            $recordFile = Join-Path $ResolvedDir 'soveraign-release.json'
+            Set-TestRecordField $recordFile $Change
+            Copy-Item -LiteralPath $recordFile -Destination (Join-Path $ArtifactDir 'soveraign-release.json') -Force
+            $recordHash = (Get-FileHash -LiteralPath $recordFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-TestRecordField (Join-Path $ResolvedDir 'identity.json') { param($i) $i['recordSha256'] = $recordHash }.GetNewClosure()
         }
 
         function Initialize-TestRegistry {
@@ -865,23 +1141,37 @@ Describe 'Approved publication lifecycle' {
         }
         Mock Invoke-SoveraignGh -ModuleName SoveraignRelease {
             if ($Arguments[0] -eq 'release' -and $Arguments[1] -eq 'download') {
+                $name = $Arguments[$Arguments.IndexOf('--pattern') + 1]
                 $dir = $Arguments[$Arguments.IndexOf('--dir') + 1]
-                Copy-Item -LiteralPath $script:RecordPath -Destination (Join-Path $dir 'soveraign-release.json')
+                $script:Downloads[$name] = 1 + [int]$script:Downloads[$name]
+                if ($script:Downloads.ContainsKey("override:$name")) {
+                    $script:Downloads["override:$name"] | Set-Content -LiteralPath (Join-Path $dir $name) -NoNewline
+                }
+                else {
+                    Copy-Item -LiteralPath (Join-Path $script:Assets $name) -Destination (Join-Path $dir $name) -Force
+                }
+                return ''
+            }
+            if ($Arguments[0] -eq 'attestation' -and $Arguments[1] -eq 'verify' -and $Arguments[2] -notlike 'oci://*') {
+                return New-TestProvenanceJson -Digest ('sha256:' + (Get-FileHash -LiteralPath $Arguments[2] -Algorithm SHA256).Hash.ToLowerInvariant()) -RunId $script:ProvenanceRunId
             }
             ''
         }
     }
 
     Context 'Resolve' {
-        It 'resolves a published release from release events and main-branch recovery' {
+        It 'resolves a published release and its durable asset inventory from release events and main-branch recovery' {
             $dir = Invoke-TestResolve
             $identity = ConvertFrom-Json (Get-Content -LiteralPath (Join-Path $dir 'identity.json') -Raw) -AsHashtable
             $identity['runId'] | Should -Be '777'
             $identity['sha'] | Should -Be $script:Rev
+            @($identity['assets'].Keys) | Should -Be @(Get-SoveraignReleaseAssetNames -Record $script:Record)
+            $identity['assets']['soveraign.oci.part000']['digest'] | Should -Be "sha256:$($script:Record.pieces[0].sha256)"
+            $identity.ContainsKey('artifactId') | Should -BeFalse
             $null = Invoke-TestResolve -EventName 'workflow_dispatch' -Ref 'refs/heads/main'
         }
 
-        It 'refuses unsafe triggers and stale or unverified evidence: <Name>' -ForEach @(
+        It 'refuses unsafe triggers and stale, unverified, or incomplete evidence: <Name>' -ForEach @(
             @{ Name = 'fork repository'; Run = @{ Repository = 'someone/soveraign' }; Change = {}; Expected = '*restricted to*' }
             @{ Name = 'dispatch outside main'; Run = @{ EventName = 'workflow_dispatch'; Ref = 'refs/heads/feature' }; Change = {}; Expected = "*dispatched from 'refs/heads/main'*" }
             @{ Name = 'unsupported trigger'; Run = @{ EventName = 'push' }; Change = {}; Expected = "*Unsupported deployment trigger 'push'*" }
@@ -892,11 +1182,15 @@ Describe 'Approved publication lifecycle' {
             @{ Name = 'release id changed'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']['id'] = 12 }; Expected = '*release ID changed*' }
             @{ Name = 'unresolvable commit'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/commits/v0.1.0'] = @{ sha = 'x' } }; Expected = '*Unable to resolve the commit*' }
             @{ Name = 'not on main'; Run = @{}; Change = { $script:Api["repos/codebeltnet/soveraign/compare/$($script:Rev)...main"] = @{ status = 'diverged' } }; Expected = '*not in main branch history*' }
-            @{ Name = 'missing evidence asset'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']['assets'] = @() }; Expected = '*missing the authoritative*' }
-            @{ Name = 'tampered evidence'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']['assets'][0]['digest'] = 'sha256:' + ('0' * 64) }; Expected = '*does not match the published asset digest*' }
+            @{ Name = 'missing record asset'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']['assets'] = @() }; Expected = '*missing the authoritative*' }
+            @{ Name = 'tampered record'; Run = @{}; Change = { (Get-TestReleaseAsset 'soveraign-release.json')['digest'] = 'sha256:' + ('0' * 64) }; Expected = '*does not match the published asset digest*' }
             @{ Name = 'stale release run'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/actions/runs/777']['head_sha'] = $script:OtherRev }; Expected = '*refusing stale or unverified evidence*' }
             @{ Name = 'failed release run'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/actions/runs/777']['conclusion'] = 'failure' }; Expected = '*refusing stale or unverified evidence*' }
-            @{ Name = 'expired artifact'; Run = @{}; Change = { $script:Api['repos/codebeltnet/soveraign/actions/runs/777/artifacts?name=soveraign-release']['artifacts'][0]['expired'] = $true }; Expected = '*expired or unavailable*never rebuilds*' }
+            @{ Name = 'missing archive piece'; Run = @{}; Change = { $release = $script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']; $release['assets'] = @($release['assets'] | Where-Object { $_['name'] -ne 'soveraign.oci.part001' }) }; Expected = '*do not match the durable release inventory*never rebuilds*' }
+            @{ Name = 'unexpected asset'; Run = @{}; Change = { $release = $script:Api['repos/codebeltnet/soveraign/releases/tags/v0.1.0']; $release['assets'] = @($release['assets']) + @(@{ name = 'extra.txt'; digest = 'sha256:' + ('1' * 64); size = 1 }) }; Expected = '*do not match the durable release inventory*' }
+            @{ Name = 'asset without digest'; Run = @{}; Change = { (Get-TestReleaseAsset 'soveraign.oci.tar.sha256')['digest'] = $null }; Expected = "*'soveraign.oci.tar.sha256' has no authoritative SHA-256 digest*" }
+            @{ Name = 'substituted piece'; Run = @{}; Change = { (Get-TestReleaseAsset 'soveraign.oci.part000')['digest'] = 'sha256:' + ('2' * 64) }; Expected = "*'soveraign.oci.part000' does not match the OCI archive piece*" }
+            @{ Name = 'truncated piece'; Run = @{}; Change = { (Get-TestReleaseAsset 'soveraign.oci.part000')['size'] = 1 }; Expected = "*'soveraign.oci.part000' does not match the OCI archive piece*" }
         ) {
             & $Change
             { Invoke-TestResolve @Run } | Should -Throw $Expected
@@ -910,41 +1204,137 @@ Describe 'Approved publication lifecycle' {
         It 'rejects release records that do not match the resolved identity' {
             $record = ConvertFrom-Json (Get-Content -LiteralPath $script:RecordPath -Raw) -AsHashtable
             { Assert-SoveraignReleaseRecord -Record $record -Tag 'v0.1.0' -Commit $script:OtherRev } | Should -Throw '*(sourceCommit)*'
-            $record['platforms'][0]['manifestDigest'] = 'bad'
+            $record['platforms'][0]['sbomDigest'] = 'bad'
             { Assert-SoveraignReleaseRecord -Record $record -Tag 'v0.1.0' -Commit $script:Rev } | Should -Throw '*(platforms)*'
         }
     }
 
-    Context 'Verify retained artifact' {
-        BeforeEach { $script:Resolved = Invoke-TestResolve }
+    Context 'Restore from durable release assets' {
+        It 'reconstructs and verifies the exact archive, SBOM evidence, and signed build provenance' {
+            $env:GITHUB_OUTPUT = Join-Path $TestDrive "restore-output-$([guid]::NewGuid().ToString('N')).txt"
+            $dir = Invoke-TestRestore
+            (Get-FileHash -LiteralPath (Join-Path $dir 'soveraign.oci.tar') -Algorithm SHA256).Hash.ToLowerInvariant() | Should -Be $script:Record.archive.sha256
+            Test-Path -LiteralPath (Join-Path $dir '.pieces') | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $dir '.provenance') | Should -BeFalse
+            @(Get-ChildItem -LiteralPath $dir -Filter '*.derived').Count | Should -Be 0
+            Get-Content -LiteralPath $env:GITHUB_OUTPUT | Should -Contain "index-digest=$($script:Record.indexDigest)"
+            foreach ($piece in $script:Record.pieces) { $script:Downloads[$piece.name] | Should -Be 1 }
 
-        It 'verifies the retained archive against the published evidence' {
-            Invoke-SoveraignVerifyRelease -ResolvedDir $script:Resolved -ArtifactDir $script:Artifact | Should -Be $script:Record.indexDigest
+            Should -Invoke Invoke-SoveraignGh -ModuleName SoveraignRelease -Times 3 -Exactly -ParameterFilter {
+                ($Arguments -join ' ') -match '^attestation verify \S+\.json --repo codebeltnet/soveraign --signer-workflow codebeltnet/soveraign/\.github/workflows/release\.yml --source-ref refs/tags/v0\.1\.0 --source-digest [0-9a-f]{40} --predicate-type https://slsa\.dev/provenance/v1 --deny-self-hosted-runners --format json$'
+            }
         }
 
-        It 'refuses substituted or corrupted artifacts' {
-            $copy = Join-Path $TestDrive "artifact-copy-$([guid]::NewGuid().ToString('N'))"
-            Copy-Item -LiteralPath $script:Artifact -Destination $copy -Recurse
+        It 'refuses substituted or corrupted durable assets' {
+            $resolved = Invoke-TestResolve
+            $script:Downloads['override:soveraign.oci.part001'] = 'tampered'
+            { Invoke-TestRestore -ResolvedDir $resolved } | Should -Throw "*'soveraign.oci.part001' could not be downloaded or does not match*"
+            $script:Downloads.Remove('override:soveraign.oci.part001')
+            $script:Downloads['override:soveraign.amd64.spdx.json'] = 'tampered'
+            { Invoke-TestRestore -ResolvedDir $resolved } | Should -Throw "*'soveraign.amd64.spdx.json' could not be downloaded*"
+        }
+
+        It 'refuses pieces that match a substituted asset inventory but not the release record' {
+            $resolved = Invoke-TestResolve
+            $script:Downloads['override:soveraign.oci.part000'] = 'other'
+            Set-TestRecordField (Join-Path $resolved 'identity.json') {
+                param($i)
+                $i['assets']['soveraign.oci.part000']['digest'] = 'sha256:' + (Get-TestDigest (ConvertTo-TestBytes 'other')).Substring(7)
+                $i['assets']['soveraign.oci.part000']['size'] = 5
+            }
+            { Invoke-TestRestore -ResolvedDir $resolved } | Should -Throw "*piece 'soveraign.oci.part000' differs from the release record*"
+        }
+
+        It 'refuses a resolved identity without a durable asset inventory' {
+            $resolved = Invoke-TestResolve
+            Set-TestRecordField (Join-Path $resolved 'identity.json') { param($i) $i.Remove('assets') }
+            { Invoke-TestRestore -ResolvedDir $resolved } | Should -Throw '*no durable asset inventory*'
+        }
+
+        It 'refuses a reconstructed archive whose checksum differs from the record' {
+            $resolved = Invoke-TestResolve
+            $artifact = Join-Path $TestDrive "artifact-$([guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $artifact | Out-Null
+            Edit-TestRecord -ResolvedDir $resolved -ArtifactDir $artifact -Change { param($r) $r['archive']['sha256'] = '0' * 64 }
+            { $null = Invoke-SoveraignRestore -ResolvedDir $resolved -ArtifactDir $artifact -Repository 'codebeltnet/soveraign' } | Should -Throw '*Reconstructed OCI archive does not match*'
+        }
+
+        It 'refuses build provenance that is not bound to the originating release run' {
+            $script:ProvenanceRunId = '778'
+            { Invoke-TestRestore } | Should -Throw "*No build provenance signed by release run 777 of v0.1.0 binds the OCI index*"
+        }
+
+        It 'refuses an SPDX asset that is not the SBOM embedded in the verified index' {
+            $resolved = Invoke-TestResolve
+            $artifact = Invoke-TestRestore -ResolvedDir $resolved
+            'substituted sbom' | Set-Content -LiteralPath (Join-Path $artifact 'soveraign.amd64.spdx.json')
+            $sha = (Get-FileHash -LiteralPath (Join-Path $artifact 'soveraign.amd64.spdx.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+            Edit-TestRecord -ResolvedDir $resolved -ArtifactDir $artifact -Change { param($r) $r['platforms'][0]['sbom']['sha256'] = $sha }
+            { Invoke-SoveraignVerifyRelease -ResolvedDir $resolved -ArtifactDir $artifact } | Should -Throw '*not the SPDX document embedded in the verified OCI index*'
+            Test-Path -LiteralPath (Join-Path $artifact 'soveraign.amd64.spdx.json.derived') | Should -BeFalse
+        }
+
+        It 'refuses substituted or corrupted verification inputs' {
+            $resolved = Invoke-TestResolve
+            $copy = Invoke-TestRestore -ResolvedDir $resolved
             'tampered' | Set-Content -LiteralPath (Join-Path $copy 'soveraign.amd64.spdx.json')
-            { Invoke-SoveraignVerifyRelease -ResolvedDir $script:Resolved -ArtifactDir $copy } | Should -Throw '*SBOM evidence for linux/amd64*'
+            { Invoke-SoveraignVerifyRelease -ResolvedDir $resolved -ArtifactDir $copy } | Should -Throw '*SBOM evidence for linux/amd64*'
             'bad  soveraign.oci.tar' | Set-Content -LiteralPath (Join-Path $copy 'soveraign.oci.tar.sha256')
-            { Invoke-SoveraignVerifyRelease -ResolvedDir $script:Resolved -ArtifactDir $copy } | Should -Throw '*checksum file does not match*'
+            { Invoke-SoveraignVerifyRelease -ResolvedDir $resolved -ArtifactDir $copy } | Should -Throw '*checksum file does not match*'
             '{}' | Set-Content -LiteralPath (Join-Path $copy 'soveraign-release.json')
-            { Invoke-SoveraignVerifyRelease -ResolvedDir $script:Resolved -ArtifactDir $copy } | Should -Throw '*differs from the published release evidence*'
-            '{}' | Set-Content -LiteralPath (Join-Path $script:Resolved 'soveraign-release.json')
-            { Invoke-SoveraignVerifyRelease -ResolvedDir $script:Resolved -ArtifactDir $script:Artifact } | Should -Throw '*changed after resolution*'
+            { Invoke-SoveraignVerifyRelease -ResolvedDir $resolved -ArtifactDir $copy } | Should -Throw '*differs from the published release evidence*'
+            '{}' | Set-Content -LiteralPath (Join-Path $resolved 'soveraign-release.json')
+            { Invoke-SoveraignVerifyRelease -ResolvedDir $resolved -ArtifactDir $copy } | Should -Throw '*changed after resolution*'
         }
 
         It 'refuses archive content that differs from the release record' {
+            $resolved = Invoke-TestResolve
+            $artifact = Invoke-TestRestore -ResolvedDir $resolved
             Mock Test-SoveraignReleaseArchive -ModuleName SoveraignRelease {
                 [pscustomobject]@{ IndexDigest = 'x'; Platforms = @{ 'linux/amd64' = [pscustomobject]@{ ManifestDigest = 'other'; ConfigDigest = ''; AttestationDigest = '' } } }
             }
-            { Invoke-SoveraignVerifyRelease -ResolvedDir $script:Resolved -ArtifactDir $script:Artifact } | Should -Throw '*differs from the release record*'
+            { Invoke-SoveraignVerifyRelease -ResolvedDir $resolved -ArtifactDir $artifact } | Should -Throw '*differs from the release record*'
+        }
+    }
+
+    Context 'Signed build provenance' {
+        It 'verifies provenance in the originating release run against the local archive' {
+            Invoke-SoveraignVerifyProvenance -Tag 'v0.1.0' -ArchivePath (Join-Path $script:Assembled 'soveraign.oci.tar') -AssetsDir $script:Assets -Revision $script:Rev
+            Should -Invoke Invoke-SoveraignGh -ModuleName SoveraignRelease -Times 3 -Exactly -ParameterFilter { $Arguments[0] -eq 'attestation' }
+            Test-Path -LiteralPath (Join-Path $script:Assembled '.provenance') | Should -BeFalse
+        }
+
+        It 'refuses an archive that differs from the release record or another tag' {
+            $other = New-TestOciArchive -Path (Join-Path $TestDrive 'prov/other.oci.tar') -Architectures @('amd64', 'arm64') -Release
+            { Invoke-SoveraignVerifyProvenance -Tag 'v0.1.0' -ArchivePath $other.Path -AssetsDir $script:Assets -Revision $script:Rev } | Should -Throw '*does not match the release record*'
+            { Invoke-SoveraignVerifyProvenance -Tag 'v0.1.1' -ArchivePath $other.Path -AssetsDir $script:Assets -Revision $script:Rev } | Should -Throw '*does not match the resolved release identity*'
+        }
+
+        It 'accepts only statements for the exact subject that were signed by the recorded release run: <Name>' -ForEach @(
+            @{ Name = 'match'; Result = @{ verificationResult = @{ statement = @{ subject = @(@{ name = 'n'; digest = @{ sha256 = 'aa' } }) }; signature = @{ certificate = @{ runInvocationURI = 'https://github.com/codebeltnet/soveraign/actions/runs/5/attempts/2' } } } }; Expected = $true }
+            @{ Name = 'not an object'; Result = 'x'; Expected = $false }
+            @{ Name = 'no verification result'; Result = @{ attestation = @{} }; Expected = $false }
+            @{ Name = 'no certificate'; Result = @{ verificationResult = @{ statement = @{}; signature = @{} } }; Expected = $false }
+            @{ Name = 'other run'; Result = @{ verificationResult = @{ statement = @{ subject = @(@{ name = 'n'; digest = @{ sha256 = 'aa' } }) }; signature = @{ certificate = @{ runInvocationURI = 'https://github.com/codebeltnet/soveraign/actions/runs/55/attempts/1' } } } }; Expected = $false }
+            @{ Name = 'other repository'; Result = @{ verificationResult = @{ statement = @{ subject = @(@{ name = 'n'; digest = @{ sha256 = 'aa' } }) }; signature = @{ certificate = @{ runInvocationURI = 'https://github.com/fork/soveraign/actions/runs/5/attempts/1' } } } }; Expected = $false }
+            @{ Name = 'other subject name'; Result = @{ verificationResult = @{ statement = @{ subject = @(@{ name = 'm'; digest = @{ sha256 = 'aa' } }) }; signature = @{ certificate = @{ runInvocationURI = 'https://github.com/codebeltnet/soveraign/actions/runs/5/attempts/1' } } } }; Expected = $false }
+            @{ Name = 'other subject digest'; Result = @{ verificationResult = @{ statement = @{ subject = @(@{ name = 'n'; digest = @{ sha256 = 'bb' } }, 'x') }; signature = @{ certificate = @{ runInvocationURI = 'https://github.com/codebeltnet/soveraign/actions/runs/5/attempts/1' } } } }; Expected = $false }
+        ) {
+            InModuleScope SoveraignRelease -Parameters @{ Result = $Result; Expected = $Expected } {
+                param($Result, $Expected)
+                Test-SoveraignProvenanceResult -Result $Result -SubjectName 'n' -SubjectDigest 'sha256:aa' -RunId '5' | Should -Be $Expected
+            }
         }
     }
 
     Context 'Promotion and published verification' {
+        BeforeAll {
+            $script:Artifact = $null
+        }
+
         BeforeEach {
+            # Restore once, using the durable-asset mocks from the enclosing BeforeEach, before gh is re-mocked below.
+            if (-not $script:Artifact) { $script:Artifact = Invoke-TestRestore }
             $script:Resolved = Invoke-TestResolve
             $script:Out = Join-Path $TestDrive "pub-out-$([guid]::NewGuid().ToString('N'))"
             $script:DockerConfig = Join-Path $TestDrive 'docker-config.json'
@@ -966,22 +1356,31 @@ Describe 'Approved publication lifecycle' {
                 $script:Registry[$destination] = $entry
                 , [byte[]]@()
             }
+            Mock Assert-SoveraignPublicDistribution -ModuleName SoveraignRelease {}
             $script:AttestationCalls = [System.Collections.Generic.List[string]]::new()
             Mock Invoke-SoveraignGh -ModuleName SoveraignRelease { $script:AttestationCalls.Add($Arguments -join ' '); '' }
             $env:GITHUB_OUTPUT = Join-Path $TestDrive "publish-output-$([guid]::NewGuid().ToString('N')).txt"
         }
 
-        It 'promotes exact before floating tags, verifies publication, and verifies attestations' {
+        It 'creates a nonexistent repository on the first release, verifies public pulls, provenance, and publication evidence' {
             $published = Invoke-SoveraignPublish -ResolvedDir $script:Resolved -ArtifactDir $script:Artifact -OutDir $script:Out -DockerConfigPath $script:DockerConfig
             @($published | ForEach-Object tag) | Should -Be @('0.1.0', '0.1', '0')
             @($published | ForEach-Object action) | Should -Be @('Publish', 'Publish', 'Publish')
             $script:SkopeoCalls[0] | Should -Be "copy --all --preserve-digests oci-archive:$([IO.Path]::GetFullPath((Join-Path $script:Artifact 'soveraign.oci.tar'))):0.1.0 docker://$($script:Repo):0.1.0"
             $script:SkopeoCalls[1] | Should -Be "copy --all --preserve-digests docker://$($script:Repo)@$($script:Record.indexDigest) docker://$($script:Repo):0.1"
-            Get-Content -LiteralPath $env:GITHUB_OUTPUT | Should -Contain "amd64-digest=$($script:Record.platforms[0].manifestDigest)"
+            $outputs = Get-Content -LiteralPath $env:GITHUB_OUTPUT
+            $outputs | Should -Contain "amd64-digest=$($script:Record.platforms[0].manifestDigest)"
+            $predicateLine = @($outputs | Where-Object { $_ -like 'publication-predicate=*' })[0]
+            $predicate = Get-Content -LiteralPath $predicateLine.Substring('publication-predicate='.Length) -Raw | ConvertFrom-Json
+            $predicate.purl | Should -Be 'pkg:docker/codebeltnet/soveraign@0.1.0'
+            $predicate.releaseId | Should -Be 'v0.1.0'
 
             Invoke-SoveraignVerifyPublished -ResolvedDir $script:Resolved -OutDir $script:Out
-            $script:AttestationCalls.Count | Should -Be 6
-            $script:AttestationCalls[0] | Should -Be "attestation verify oci://$($script:Repo)@$($script:Record.indexDigest) --repo codebeltnet/soveraign --signer-workflow codebeltnet/soveraign/.github/workflows/deploy.yml --bundle-from-oci"
+            Should -Invoke Assert-SoveraignPublicDistribution -ModuleName SoveraignRelease -Times 1 -Exactly -ParameterFilter { $Repository -eq $script:Repo -and $Tag -eq '0.1.0' -and $ExpectedDigest -eq $script:Record.indexDigest }
+            $script:AttestationCalls.Count | Should -Be 5
+            $script:AttestationCalls[0] | Should -Be "attestation verify oci://$($script:Repo)@$($script:Record.indexDigest) --repo codebeltnet/soveraign --signer-workflow codebeltnet/soveraign/.github/workflows/release.yml --source-ref refs/tags/v0.1.0 --source-digest $($script:Rev) --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners"
+            $script:AttestationCalls[3] | Should -Be "attestation verify oci://$($script:Repo)@$($script:Record.indexDigest) --repo codebeltnet/soveraign --signer-workflow codebeltnet/soveraign/.github/workflows/deploy.yml --predicate-type https://in-toto.io/attestation/release/v0.1 --deny-self-hosted-runners --bundle-from-oci"
+            $script:AttestationCalls[4] | Should -Not -Match 'bundle-from-oci'
         }
 
         It 'recovers idempotently and never regresses floating tags that reference newer releases' {
@@ -1030,6 +1429,7 @@ Describe 'Approved publication lifecycle' {
             @{ Name = 'platform coverage'; Change = { $entry = Get-TestPublishedEntry; $doc = ConvertFrom-Json (ConvertTo-Json $entry.Document -Depth 20) -AsHashtable; $doc['manifests'] = @($doc['manifests'][1..3]); $script:Registry["$($script:Repo):0.1.0"] = [pscustomobject]@{ Digest = $entry.Digest; Document = $doc } }; Expected = '*does not contain the verified linux/amd64*' }
             @{ Name = 'extra manifests'; Change = { $entry = Get-TestPublishedEntry; $doc = ConvertFrom-Json (ConvertTo-Json $entry.Document -Depth 20) -AsHashtable; $doc['manifests'] = @($doc['manifests'] + @(@{ digest = 'sha256:z' })); $script:Registry["$($script:Repo):0.1.0"] = [pscustomobject]@{ Digest = $entry.Digest; Document = $doc } }; Expected = '*contains 5 manifests*' }
             @{ Name = 'rewritten child'; Change = { $script:Registry.Remove("$($script:Repo)@$($script:Record.platforms[1].attestationDigest)") }; Expected = '*missing or was rewritten*' }
+            @{ Name = 'private repository'; Change = { Mock Assert-SoveraignPublicDistribution -ModuleName SoveraignRelease { throw 'not anonymously pullable' } }; Expected = '*not anonymously pullable*' }
             @{ Name = 'attestation verification'; Change = { Mock Invoke-SoveraignGh -ModuleName SoveraignRelease { throw 'gh attestation failed' } }; Expected = '*gh attestation failed*' }
         ) {
             $null = Invoke-SoveraignPublish -ResolvedDir $script:Resolved -ArtifactDir $script:Artifact -OutDir $script:Out -DockerConfigPath $script:DockerConfig
@@ -1044,9 +1444,11 @@ Describe 'Workflow entry point' {
         @{ Command = 'ValidateTag'; Function = 'Invoke-SoveraignValidateTag' }
         @{ Command = 'RecordNative'; Function = 'Invoke-SoveraignRecordNative' }
         @{ Command = 'Assemble'; Function = 'Invoke-SoveraignAssemble' }
+        @{ Command = 'Split'; Function = 'Invoke-SoveraignSplit' }
+        @{ Command = 'VerifyProvenance'; Function = 'Invoke-SoveraignVerifyProvenance' }
         @{ Command = 'DraftRelease'; Function = 'Invoke-SoveraignDraftRelease' }
         @{ Command = 'Resolve'; Function = 'Invoke-SoveraignResolve' }
-        @{ Command = 'Verify'; Function = 'Invoke-SoveraignVerifyRelease' }
+        @{ Command = 'Restore'; Function = 'Invoke-SoveraignRestore' }
         @{ Command = 'Publish'; Function = 'Invoke-SoveraignPublish' }
         @{ Command = 'VerifyPublished'; Function = 'Invoke-SoveraignVerifyPublished' }
     ) {

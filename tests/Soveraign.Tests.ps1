@@ -83,11 +83,45 @@ Describe 'Release engineering and distribution policy invariants' {
         }
     }
 
-    It 'uploads large OCI archives only for tagged releases' {
+    It 'uploads large OCI archives only for tagged releases and only as short-lived transfer artifacts' {
         $script:Workflow['container'] | Should -Match "if: \$\{\{ github.event_name == 'push' && github.ref_type == 'tag' \}\}"
         $script:Workflow['container'] | Should -Match 'soveraign-native-metadata-'
         $script:Workflow['release'] | Should -Match 'codebeltnet/oci-artifact-verify@v1'
-        $script:Workflow['release'] | Should -Match 'retention-days: 30'
+        $script:Workflow['release'] | Should -Not -Match 'retention-days: (?!1\b)\d+'
+    }
+
+    It 'attaches the split OCI archive durably to the draft release and verifies it before removing transient artifacts' {
+        $release = $script:Workflow['release']
+        $split = $release.IndexOf('-Command Split')
+        $draft = $release.IndexOf('-Command DraftRelease')
+        $cleanup = $release.IndexOf('--method DELETE "repos/$GH_REPO/actions/artifacts/')
+        $split | Should -BeGreaterThan 0
+        $draft | Should -BeGreaterThan $split
+        $cleanup | Should -BeGreaterThan $draft
+        $draftJob = $release.Substring($release.IndexOf('  draft-release:'))
+        $draftJob | Should -Match 'actions: write'
+        $draftJob | Should -Match 'contents: write'
+        $draftJob | Should -Match 'continue-on-error: true'
+    }
+
+    It 'signs build provenance in the originating release workflow without registry credentials' {
+        $release = $script:Workflow['release']
+        @([regex]::Matches($release, 'actions/attest@')).Count | Should -Be 3
+        @([regex]::Matches($release, 'push-to-registry: false')).Count | Should -Be 3
+        $release | Should -Match 'id-token: write'
+        $release | Should -Match 'attestations: write'
+        $release | Should -Match 'subject-digest: \$\{\{ steps\.assemble\.outputs\.(index|amd64|arm64)-digest \}\}'
+        $release.IndexOf('-Command VerifyProvenance') | Should -BeGreaterThan $release.LastIndexOf('actions/attest@')
+        $release | Should -Not -Match 'predicate-type'
+        $release | Should -Not -Match 'sbom-path'
+    }
+
+    It 'recovers only from durable release assets, never from Actions artifacts of the release run' {
+        $deploy = $script:Workflow['deploy']
+        $deploy | Should -Not -Match 'run-id: \$\{\{ needs\.'
+        $deploy | Should -Not -Match 'name: soveraign-release\b'
+        @([regex]::Matches($deploy, '-Command Restore')).Count | Should -Be 2
+        $deploy | Should -Match 'attestations: read'
     }
 
     It 'publishes to Docker Hub only from the approved Production deployment with credentials kept alive through attestation' {
@@ -98,8 +132,10 @@ Describe 'Release engineering and distribution policy invariants' {
         $deploy | Should -Match 'secrets\.DOCKERHUB_TOKEN'
         $deploy | Should -Match 'subject-name: \$\{\{ env\.IMAGE_REPOSITORY \}\}'
         $deploy | Should -Match 'IMAGE_REPOSITORY: docker\.io/codebeltnet/soveraign'
-        $deploy | Should -Match 'run-id: \$\{\{ needs\.resolve\.outputs\.run-id \}\}'
-        @([regex]::Matches($deploy, 'push-to-registry: true')).Count | Should -Be 3
+        # Deployment records publication evidence only; it never re-signs build provenance.
+        @([regex]::Matches($deploy, 'actions/attest@')).Count | Should -Be 1
+        @([regex]::Matches($deploy, 'push-to-registry: true')).Count | Should -Be 1
+        $deploy | Should -Match 'predicate-type: https://in-toto\.io/attestation/release/v0\.1'
         $login = $deploy.IndexOf('docker login docker.io')
         $verify = $deploy.IndexOf('-Command VerifyPublished')
         $logout = $deploy.IndexOf('docker logout docker.io')
