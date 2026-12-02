@@ -1,4 +1,4 @@
-name: CI
+name: PR Flow
 
 on:
   pull_request:
@@ -15,14 +15,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: pr-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   validate:
-    name: Validate workflows, MinVer, and contracts (${{ matrix.os }})
+    name: Validate workflows, MinVer, unit tests, and contracts (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -31,13 +31,12 @@ jobs:
           - { os: windows, runner: windows-2025, lint: false }
     steps:
       - name: Check out repository with full history and tags
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: codebeltnet/git-checkout@v1
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          ref: ${{ github.sha }}
 
       - name: Install .NET SDK
-        uses: codebeltnet/install-dotnet@v3.2.0
+        uses: codebeltnet/install-dotnet@v3
         with:
           versionPrecision: patch
 
@@ -58,24 +57,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Install-PSResource -Name Pester -Version '5.7.1' -Repository PSGallery -TrustRepository -Scope CurrentUser
 
-      - name: Run contract and versioning tests
+      - name: Run unit and contract tests with 100% release-tooling coverage
         shell: pwsh
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $config = New-PesterConfiguration
-          $config.Run.Path = './tests/Soveraign.Tests.ps1'
-          $config.Run.Exit = $true
-          $config.Output.Verbosity = 'Detailed'
-          Invoke-Pester -Configuration $config
+        run: ./tests/Invoke-UnitTests.ps1 -CoverageOutputDir ./coverage
 
   containers:
     uses: ./.github/workflows/container.yml
-    permissions:
-      contents: read
-      packages: write
     with:
-      push-by-digest: false
       runtime-smoke-targets: ${{ github.event.inputs.runtime_smoke_targets || 'codex,claude,antigravity,opencode,copilot,freebuff' }}
 
   quality-gate:

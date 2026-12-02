@@ -21,7 +21,7 @@ Soveraign provides the **operating environment** for persistent digital colleagu
 - **Infrastructure ownership:** Self-hosted execution, declarative configuration, instance-scoped persistent volumes, and external host-controlled lifecycle controls.
 - **Independent operational identity:** Agents operate with their own OS identity, Git identity, mailboxes, workspaces, and explicitly granted external resources — distinct from AI subscription ownership.
 - **Separated official runtime provisioning:** One generic engineering image paired with explicit post-deployment installation of official, unmodified AI agent CLIs into persistent user-controlled directories.
-- **Engineering discipline:** Native `linux/amd64` and `linux/arm64` execution on Ubuntu 26.04 LTS, standalone MinVer semantic versioning, build-once OCI promotion, and reproducible verification.
+- **Engineering discipline:** Native `linux/amd64` and `linux/arm64` execution on Ubuntu 26.04 LTS, standalone MinVer semantic versioning, build-once OCI promotion to Docker Hub with signed attestations, and reproducible verification.
 
 Soveraign is **not** another AI coding agent, custom harness, inference gateway, authentication broker, IDE, identity provider, database-backed memory engine, web dashboard, scheduler, or distributed orchestration platform.
 
@@ -41,6 +41,15 @@ Soveraign is **not** another AI coding agent, custom harness, inference gateway,
 - **Instance-scoped persistence & simple remote operations:** Independently scoped Compose project and volumes per instance, ordinary SSH to the execution host, `docker exec`, persistent `tmux` sessions, and host-controlled pause/stop/kill/backup workflows — with no publicly exposed container ports and no vendor downloads on container startup.
 
 ## Quick Start
+
+Released images are published on Docker Hub as a multi-architecture (`linux/amd64`, `linux/arm64`) image, with no GitHub account required:
+
+```bash
+docker pull codebeltnet/soveraign:0.1.0
+gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.0 --repo codebeltnet/soveraign   # optional provenance check
+```
+
+Every stable release publishes `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH` tags (for example `0`, `0.1`, `0.1.0`). There is never a `latest` tag. Pin an exact version or digest, and upgrade deliberately (see [docs/release.md](docs/release.md)).
 
 ### 1. Configure an Instance (Outside Version Control)
 
@@ -76,14 +85,14 @@ Inside `tmux`, authenticate your chosen official runtime natively and start work
 # Calculate semantic version via standalone minver-cli
 pwsh -NoProfile -File ./scripts/Get-SoveraignVersion.ps1
 
-# Run unit and contract tests
-pwsh -NoProfile -Command "Invoke-Pester ./tests/Soveraign.Tests.ps1 -Output Detailed"
+# Run unit and contract tests (enforces 100% release-tooling coverage)
+pwsh -NoProfile -File ./tests/Invoke-UnitTests.ps1
 
 # Build natively for the current host architecture and load into Docker
 pwsh -NoProfile -File ./scripts/Build-SoveraignImage.ps1 -Load -PassThru
 
 # Run native container smoke tests
-pwsh -NoProfile -File ./scripts/Test-SoveraignContainer.ps1 -ImageTag ghcr.io/codebeltnet/soveraign:<version>
+pwsh -NoProfile -File ./scripts/Test-SoveraignContainer.ps1 -ImageTag docker.io/codebeltnet/soveraign:<version>
 ```
 
 ## Documentation
@@ -92,6 +101,7 @@ pwsh -NoProfile -File ./scripts/Test-SoveraignContainer.ps1 -ImageTag ghcr.io/co
 |---|---|
 | [Architecture & Principles](docs/architecture.md) | Governing principles, ubiquitous language, identity vs. subscription ownership, lifecycles, and ADRs |
 | [Public Compatibility Contract](docs/compatibility.md) | SemVer compatibility surface, environment variables, instance-scoped layout, and upgrade policy |
+| [Release Engineering & Distribution](docs/release.md) | Docker Hub distribution, semantic version tags, build-once release lifecycle, attestations, and operator prerequisites |
 | [Agent Runtimes](docs/runtimes.md) | Official post-deployment runtimes, provider terms & delegation analysis, authentication boundaries, and standards |
 | [Operations & Persistence](docs/operations.md) | Lifecycles, instance isolation, external kill switch, SSH/`tmux` access, file-first backup/restore, and upgrades |
 | [Security Model](docs/security.md) | Administrative autonomy vs. host authority, container vs. VM isolation, Docker daemon boundaries, and residual risks |

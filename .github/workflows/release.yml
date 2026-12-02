@@ -1,9 +1,15 @@
-name: Release
+name: Release Flow
+
+# Tagged release: validate the tag against MinVer, build each architecture once on its native runner,
+# verify the exact OCI content, assemble one multi-architecture OCI index without rebuilding, sign its
+# build provenance from this originating run, and attach the verified OCI archive (split below GitHub's
+# per-file limit) and its evidence durably to a draft GitHub Release. Temporary Actions artifacts only
+# carry outputs between jobs and are removed once the draft's attachments are verified.
+# No registry credentials are available here; publication happens only in deploy.yml after human approval.
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -12,211 +18,191 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  IMAGE_REPOSITORY: ghcr.io/codebeltnet/soveraign
-
 jobs:
   validate:
-    name: Validate release tag, MinVer, and contracts
+    name: Validate release tag, MinVer, unit tests, and contracts
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     outputs:
-      version: ${{ steps.minver.outputs.version }}
-      is-prerelease: ${{ steps.minver.outputs.is-prerelease }}
+      version: ${{ steps.tag.outputs.version }}
+      is-prerelease: ${{ steps.tag.outputs.is-prerelease }}
     steps:
       - name: Check out tagged commit with full history and tags
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: codebeltnet/git-checkout@v1
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          ref: ${{ github.sha }}
 
       - name: Install .NET SDK
-        uses: codebeltnet/install-dotnet@v3.2.0
+        uses: codebeltnet/install-dotnet@v3
         with:
           versionPrecision: patch
 
-      - id: minver
-        name: Verify MinVer version matches Git tag
+      - id: tag
+        name: Verify Git tag matches MinVer and the tagged revision
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $info = ./scripts/Get-SoveraignVersion.ps1 -AsObject
-          $expectedTag = "v$($info.Version)"
-          if ($env:RELEASE_TAG -cne $expectedTag) {
-            throw "Git tag '$($env:RELEASE_TAG)' does not match MinVer calculated tag '$expectedTag'."
-          }
-          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$($info.Version)" -Encoding utf8NoBOM
-          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "is-prerelease=$($info.IsPrerelease.ToString().ToLowerInvariant())" -Encoding utf8NoBOM
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command ValidateTag
 
-      - name: Install Pester 5 and run contract tests
+      - name: Validate GitHub Actions workflows with actionlint
+        run: |
+          set -euo pipefail
+          ARCHIVE="${RUNNER_TEMP}/actionlint.tar.gz"
+          curl -fsSL -o "$ARCHIVE" 'https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz'
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  '"$ARCHIVE" | sha256sum -c -
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP" actionlint
+          "${RUNNER_TEMP}/actionlint"
+
+      - name: Install Pester 5
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           Install-PSResource -Name Pester -Version '5.7.1' -Repository PSGallery -TrustRepository -Scope CurrentUser
-          $config = New-PesterConfiguration
-          $config.Run.Path = './tests/Soveraign.Tests.ps1'
-          $config.Run.Exit = $true
-          $config.Output.Verbosity = 'Detailed'
-          Invoke-Pester -Configuration $config
+
+      - name: Run unit and contract tests with 100% release-tooling coverage
+        shell: pwsh
+        run: ./tests/Invoke-UnitTests.ps1 -CoverageOutputDir ./coverage
 
   containers:
     needs: [validate]
     uses: ./.github/workflows/container.yml
-    permissions:
-      contents: read
-      packages: write
     with:
-      repository: ghcr.io/codebeltnet/soveraign
       version: ${{ needs.validate.outputs.version }}
-      push-by-digest: true
       runtime-smoke-targets: 'codex,claude,antigravity,opencode,copilot,freebuff'
 
-  assemble-and-draft-release:
-    name: Assemble multi-arch OCI manifest, attest, and draft release
+  assemble:
+    name: Assemble, verify, and sign build provenance for the multi-architecture OCI index
     needs: [validate, containers]
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
-      contents: write
-      packages: write
+      contents: read
       id-token: write
       attestations: write
+    env:
+      IMAGE_REPOSITORY: docker.io/codebeltnet/soveraign
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: codebeltnet/git-checkout@v1
         with:
-          fetch-depth: 1
+          ref: ${{ github.sha }}
 
-      - name: Download verified AMD64 verification artifacts
+      - name: Install .NET SDK
+        uses: codebeltnet/install-dotnet@v3
+        with:
+          versionPrecision: patch
+
+      - name: Download native-verified OCI archives and records
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: container-verification-amd64
-          path: verified/amd64
+          pattern: soveraign-native-*
+          path: inputs
 
-      - name: Download verified ARM64 verification artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: container-verification-arm64
-          path: verified/arm64
+      - name: Free runner disk space for the release archive and its pieces
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - id: assemble
-        name: Assemble multi-architecture OCI index from verified digests
+        name: Assemble exact native-verified AMD64 and ARM64 content into one OCI index
         shell: pwsh
-        env:
-          REGISTRY_USER: ${{ github.actor }}
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE_REPOSITORY: ${{ env.IMAGE_REPOSITORY }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          SOURCE_SHA: ${{ github.sha }}
         run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
+          ./scripts/Invoke-SoveraignRelease.ps1 -Command Assemble -InputsDir inputs -OutDir out
+          Remove-Item -LiteralPath inputs -Recurse -Force
 
-          $amd64Digest = (Get-Content -LiteralPath './verified/amd64/digest.amd64.txt' -Raw).Trim()
-          $arm64Digest = (Get-Content -LiteralPath './verified/arm64/digest.arm64.txt' -Raw).Trim()
-          if ($amd64Digest -cnotmatch '^sha256:[0-9a-f]{64}$' -or $arm64Digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
-            throw "Invalid verified architecture digests: amd64='$amd64Digest', arm64='$arm64Digest'."
-          }
+      - id: verify_oci
+        name: Verify assembled OCI archive with the Codebelt verifier
+        uses: codebeltnet/oci-artifact-verify@v1
+        with:
+          archive-path: ${{ github.workspace }}/out/soveraign.oci.tar
+          checksum-path: ${{ github.workspace }}/out/soveraign.oci.tar.sha256
+          version: ${{ steps.assemble.outputs.version }}
+          revision: ${{ github.sha }}
 
-          $tagPlan = ./scripts/Resolve-OciTagPlan.ps1 -Version $env:RELEASE_VERSION -Repository $env:IMAGE_REPOSITORY
-          $registryHost = $env:IMAGE_REPOSITORY.Split('/')[0]
-          $env:REGISTRY_TOKEN | & docker login $registryHost --username $env:REGISTRY_USER --password-stdin
-          if ($LASTEXITCODE -ne 0) { throw "docker login to $registryHost failed." }
+      - name: Confirm Codebelt verifier digest matches the release record
+        env:
+          ASSEMBLED_DIGEST: ${{ steps.assemble.outputs.index-digest }}
+          VERIFIED_DIGEST: ${{ steps.verify_oci.outputs.digest }}
+        run: test "$ASSEMBLED_DIGEST" = "$VERIFIED_DIGEST"
 
-          try {
-            $createArgs = @('buildx', 'imagetools', 'create')
-            foreach ($tag in $tagPlan.Tags) {
-              $createArgs += @('-t', $tag)
-            }
-            $createArgs += @(
-              "$($env:IMAGE_REPOSITORY)@$amd64Digest",
-              "$($env:IMAGE_REPOSITORY)@$arm64Digest"
-            )
-            & docker @createArgs
-            if ($LASTEXITCODE -ne 0) { throw "docker buildx imagetools create failed." }
+      - name: Split verified OCI archive below GitHub's per-file limit and record every piece
+        shell: pwsh
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Split -OutDir out -AssetsDir assets
 
-            $primaryTag = $tagPlan.ExactTags[0]
-            $rawInspect = & docker buildx imagetools inspect --raw $primaryTag
-            if ($LASTEXITCODE -ne 0) { throw "Failed to inspect assembled manifest '$primaryTag'." }
-            $inspectText = (& docker buildx imagetools inspect $primaryTag) -join "`n"
-            if ($inspectText -notmatch [regex]::Escape($amd64Digest) -or $inspectText -notmatch [regex]::Escape($arm64Digest)) {
-              throw "Assembled OCI index does not reference both verified architecture digests."
-            }
-            if ($inspectText -match 'Digest:\s+(sha256:[0-9a-f]{64})') {
-              $indexDigest = $Matches[1]
-            } else {
-              throw "Unable to extract assembled OCI index digest from imagetools inspect output."
-            }
-
-            New-Item -ItemType Directory -Path './release-assets' -Force | Out-Null
-            Copy-Item './verified/amd64/soveraign.amd64.spdx.json' './release-assets/'
-            Copy-Item './verified/arm64/soveraign.arm64.spdx.json' './release-assets/'
-
-            $manifestRecord = [ordered]@{
-              version     = $env:RELEASE_VERSION
-              tag         = $env:RELEASE_TAG
-              commit      = $env:SOURCE_SHA
-              repository  = $env:IMAGE_REPOSITORY
-              indexDigest = $indexDigest
-              tags        = @($tagPlan.Tags)
-              architectures = [ordered]@{
-                'linux/amd64' = $amd64Digest
-                'linux/arm64' = $arm64Digest
-              }
-            }
-            $manifestRecord | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath './release-assets/soveraign-release-digests.json' -Encoding utf8NoBOM
-
-            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "index-digest=$indexDigest" -Encoding utf8NoBOM
-            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "amd64-digest=$amd64Digest" -Encoding utf8NoBOM
-            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "arm64-digest=$arm64Digest" -Encoding utf8NoBOM
-          }
-          finally {
-            & docker logout $registryHost 2>$null | Out-Null
-          }
-
-      - name: Attest build provenance for assembled multi-arch OCI index
+      # Build provenance is signed here, by the run that built, tested, and assembled the release, for the exact
+      # tag and commit. The OCI index binds both platform manifests and their BuildKit attestation manifests,
+      # which in turn bind the complete embedded SPDX SBOM and SLSA provenance layers, all by digest.
+      - name: Sign build provenance for the multi-architecture OCI index
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE_REPOSITORY }}
           subject-digest: ${{ steps.assemble.outputs.index-digest }}
-          push-to-registry: true
+          push-to-registry: false
+          create-storage-record: false
 
-      - name: Attest SPDX SBOM for verified linux/amd64 image
+      - name: Sign build provenance for the linux/amd64 image manifest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE_REPOSITORY }}
           subject-digest: ${{ steps.assemble.outputs.amd64-digest }}
-          sbom-path: ./release-assets/soveraign.amd64.spdx.json
-          push-to-registry: true
+          push-to-registry: false
+          create-storage-record: false
 
-      - name: Attest SPDX SBOM for verified linux/arm64 image
+      - name: Sign build provenance for the linux/arm64 image manifest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE_REPOSITORY }}
           subject-digest: ${{ steps.assemble.outputs.arm64-digest }}
-          sbom-path: ./release-assets/soveraign.arm64.spdx.json
-          push-to-registry: true
+          push-to-registry: false
+          create-storage-record: false
 
-      - name: Create draft GitHub Release with verified digests and SBOMs
+      - name: Verify signed build provenance against the verified OCI content and this release run
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          IS_PRERELEASE: ${{ needs.validate.outputs.is-prerelease }}
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command VerifyProvenance -ArchivePath out/soveraign.oci.tar -AssetsDir assets
+
+      - name: Carry durable release assets to the draft release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soveraign-release-assets
+          path: assets/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  draft-release:
+    name: Create or reconcile draft GitHub Release with durable OCI assets
+    needs: [validate, assemble]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out tagged commit
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: soveraign-release-assets
+          path: release
+
+      - name: Attach durable OCI assets to the draft and verify every attachment by size and digest
+        shell: pwsh
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command DraftRelease -AssetsDir release
+
+      - name: Remove transient workflow artifacts after durable verification
+        continue-on-error: true
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            EXTRA_ARGS+=(--prerelease)
-          fi
-          gh release create "$RELEASE_TAG" \
-            ./release-assets/* \
-            --verify-tag \
-            --draft \
-            --generate-notes \
-            --title "$RELEASE_TAG" \
-            "${EXTRA_ARGS[@]}"
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].id' |
+            while read -r artifact_id; do
+              gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$artifact_id"
+            done

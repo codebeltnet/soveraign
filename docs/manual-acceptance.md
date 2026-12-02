@@ -5,7 +5,7 @@ Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately ru
 ## Prerequisites
 
 - A Linux execution host (native AMD64 or native ARM64) running Docker Engine and Docker Compose v2.
-- A verified Soveraign image tag or immutable digest (e.g., `ghcr.io/codebeltnet/soveraign:0.1.0`).
+- A verified Soveraign image tag or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.0`).
 - Authorized provider accounts/subscriptions (or dedicated scoped API keys) complying with the applicable provider terms in [docs/runtimes.md](runtimes.md).
 
 ## Test 1: Independent Instance Isolation and Remote SSH + `tmux` Survival

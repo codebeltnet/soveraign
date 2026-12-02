@@ -1,7 +1,7 @@
-#requires -Version 7.0
+#requires -Version 7.4
 [CmdletBinding()]
 param(
-    [string] $Repository = 'ghcr.io/codebeltnet/soveraign',
+    [string] $Repository = 'docker.io/codebeltnet/soveraign',
     [string] $Version,
     [ValidateSet('linux/amd64', 'linux/arm64')]
     [string] $Platform,
@@ -47,7 +47,7 @@ if (-not $Version) {
 }
 
 $tagPlan = & (Join-Path $PSScriptRoot 'Resolve-OciTagPlan.ps1') -Version $Version -Repository $Repository
-$primaryTag = $tagPlan.ExactTags[0]
+$primaryTag = $tagPlan.ExactTag
 
 $revision = (& git -C $repoRoot rev-parse HEAD 2>&1).ToString().Trim()
 if ($LASTEXITCODE -ne 0 -or $revision -cnotmatch '^[0-9a-f]{40}$') {
@@ -69,11 +69,9 @@ $buildArgs = @(
 $archiveFullPath = $null
 if ($ArchivePath) {
     $archiveFullPath = [System.IO.Path]::GetFullPath($ArchivePath, (Get-Location).Path)
-    $archiveDir = Split-Path -Parent $archiveFullPath
-    if ($archiveDir) {
-        New-Item -ItemType Directory -Path $archiveDir -Force | Out-Null
-    }
-    $buildArgs += @('--output', "type=oci,dest=$archiveFullPath")
+    New-Item -ItemType Directory -Path (Split-Path -Parent $archiveFullPath) -Force | Out-Null
+    # Export once with BuildKit SBOM and maximum SLSA provenance bound to the named platform manifest.
+    $buildArgs += @('--sbom=true', '--provenance=mode=max', '--output', "type=oci,dest=$archiveFullPath,name=$primaryTag")
 }
 elseif ($Load) {
     $buildArgs += '--load'

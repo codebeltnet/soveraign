@@ -28,36 +28,127 @@ Describe 'MinVer standalone versioning' {
 }
 
 Describe 'OCI image tag plan policy' {
-    It 'emits only exact version tag by default for stable releases and never emits :latest' {
-        $plan = & $script:TagPlanScript -Version '0.1.0' -Repository 'ghcr.io/codebeltnet/soveraign'
+    It 'publishes v0.1.0 to Docker Hub as 0, 0.1, and 0.1.0 and never emits :latest' {
+        $plan = & $script:TagPlanScript -Version '0.1.0'
         $plan.IsPrerelease | Should -BeFalse
-        $plan.ExactTags | Should -Be @('ghcr.io/codebeltnet/soveraign:0.1.0')
-        $plan.ConvenienceTags | Should -BeNullOrEmpty
-        $plan.Tags | Should -Not -Contain 'ghcr.io/codebeltnet/soveraign:latest'
+        $plan.Repository | Should -Be 'docker.io/codebeltnet/soveraign'
+        $plan.ExactTag | Should -Be 'docker.io/codebeltnet/soveraign:0.1.0'
+        $plan.FloatingTags | Should -Be @('docker.io/codebeltnet/soveraign:0.1', 'docker.io/codebeltnet/soveraign:0')
+        $plan.Tags | Should -Not -Contain 'docker.io/codebeltnet/soveraign:latest'
     }
 
-    It 'emits major convenience tag when explicitly enabled for stable releases' {
-        $plan = & $script:TagPlanScript -Version '0.1.0' -Repository 'codebeltnet/soveraign' -IncludeMajorConvenienceTag
-        $plan.ExactTags | Should -Be @('codebeltnet/soveraign:0.1.0')
-        $plan.ConvenienceTags | Should -Be @('codebeltnet/soveraign:0')
-        $plan.Tags | Should -Be @('codebeltnet/soveraign:0.1.0', 'codebeltnet/soveraign:0')
-    }
-
-    It 'never emits convenience or stable tags for prereleases even when -IncludeMajorConvenienceTag is passed' {
-        $plan = & $script:TagPlanScript -Version '0.1.0-alpha.0.3' -Repository 'ghcr.io/codebeltnet/soveraign' -IncludeMajorConvenienceTag
+    It 'publishes only the complete prerelease version for prereleases' {
+        $plan = & $script:TagPlanScript -Version '0.1.0-alpha.0.3'
         $plan.IsPrerelease | Should -BeTrue
-        $plan.ExactTags | Should -Be @('ghcr.io/codebeltnet/soveraign:0.1.0-alpha.0.3')
-        $plan.ConvenienceTags | Should -BeNullOrEmpty
-        $plan.Tags | Should -Be @('ghcr.io/codebeltnet/soveraign:0.1.0-alpha.0.3')
-    }
-
-    It 'strips SemVer build metadata from OCI tags' {
-        $plan = & $script:TagPlanScript -Version '1.2.3+build.42' -Repository 'ghcr.io/codebeltnet/soveraign'
-        $plan.OciVersionTag | Should -Be '1.2.3'
+        $plan.Tags | Should -Be @('docker.io/codebeltnet/soveraign:0.1.0-alpha.0.3')
     }
 
     It 'rejects invalid SemVer input' {
         { & $script:TagPlanScript -Version 'not-a-version' } | Should -Throw
+    }
+}
+
+Describe 'Release engineering and distribution policy invariants' {
+    BeforeAll {
+        $script:Workflow = @{}
+        foreach ($name in 'pr', 'container', 'release', 'deploy') {
+            $script:Workflow[$name] = Get-Content -LiteralPath (Join-Path $script:WorkflowsDir "$name.yml") -Raw
+        }
+    }
+
+    It 'uses the four Codebelt lifecycle workflows and no separate promotion workflow' {
+        @(Get-ChildItem -LiteralPath $script:WorkflowsDir -Filter '*.yml' | ForEach-Object Name | Sort-Object) | Should -Be @('container.yml', 'deploy.yml', 'pr.yml', 'release.yml')
+    }
+
+    It 'never references GHCR, latest, or hash-based product tags in the release lifecycle and consumer configuration' {
+        $paths = @(
+            Get-ChildItem -LiteralPath $script:WorkflowsDir -Filter '*.yml'
+            Get-ChildItem -LiteralPath (Join-Path $script:RepoRoot 'scripts') -File
+            Get-Item -LiteralPath $script:ComposePath
+            Get-Item -LiteralPath (Join-Path $script:RepoRoot 'examples/agent.env.example')
+        )
+        foreach ($file in $paths) {
+            $content = Get-Content -LiteralPath $file.FullName -Raw
+            $content | Should -Not -Match '(?i)ghcr\.io' -Because $file.Name
+            $content | Should -Not -Match 'soveraign:latest' -Because $file.Name
+            $content | Should -Not -Match 'build-\$\{?\{?\s*(RUN_ID|github\.run_id)' -Because $file.Name
+        }
+    }
+
+    It 'keeps registry credentials out of pull request, container, and release workflows' {
+        foreach ($name in 'pr', 'container', 'release') {
+            $script:Workflow[$name] | Should -Not -Match 'DOCKERHUB_' -Because "$name.yml"
+            $script:Workflow[$name] | Should -Not -Match 'packages:\s*write' -Because "$name.yml"
+            $script:Workflow[$name] | Should -Not -Match 'docker login' -Because "$name.yml"
+        }
+    }
+
+    It 'uploads large OCI archives only for tagged releases and only as short-lived transfer artifacts' {
+        $script:Workflow['container'] | Should -Match "if: \$\{\{ github.event_name == 'push' && github.ref_type == 'tag' \}\}"
+        $script:Workflow['container'] | Should -Match 'soveraign-native-metadata-'
+        $script:Workflow['release'] | Should -Match 'codebeltnet/oci-artifact-verify@v1'
+        $script:Workflow['release'] | Should -Not -Match 'retention-days: (?!1\b)\d+'
+    }
+
+    It 'attaches the split OCI archive durably to the draft release and verifies it before removing transient artifacts' {
+        $release = $script:Workflow['release']
+        $split = $release.IndexOf('-Command Split')
+        $draft = $release.IndexOf('-Command DraftRelease')
+        $cleanup = $release.IndexOf('--method DELETE "repos/$GH_REPO/actions/artifacts/')
+        $split | Should -BeGreaterThan 0
+        $draft | Should -BeGreaterThan $split
+        $cleanup | Should -BeGreaterThan $draft
+        $draftJob = $release.Substring($release.IndexOf('  draft-release:'))
+        $draftJob | Should -Match 'actions: write'
+        $draftJob | Should -Match 'contents: write'
+        $draftJob | Should -Match 'continue-on-error: true'
+    }
+
+    It 'signs build provenance in the originating release workflow without registry credentials' {
+        $release = $script:Workflow['release']
+        @([regex]::Matches($release, 'actions/attest@')).Count | Should -Be 3
+        @([regex]::Matches($release, 'push-to-registry: false')).Count | Should -Be 3
+        $release | Should -Match 'id-token: write'
+        $release | Should -Match 'attestations: write'
+        $release | Should -Match 'subject-digest: \$\{\{ steps\.assemble\.outputs\.(index|amd64|arm64)-digest \}\}'
+        $release.IndexOf('-Command VerifyProvenance') | Should -BeGreaterThan $release.LastIndexOf('actions/attest@')
+        $release | Should -Not -Match 'predicate-type'
+        $release | Should -Not -Match 'sbom-path'
+    }
+
+    It 'recovers only from durable release assets, never from Actions artifacts of the release run' {
+        $deploy = $script:Workflow['deploy']
+        $deploy | Should -Not -Match 'run-id: \$\{\{ needs\.'
+        $deploy | Should -Not -Match 'name: soveraign-release\b'
+        @([regex]::Matches($deploy, '-Command Restore')).Count | Should -Be 2
+        $deploy | Should -Match 'attestations: read'
+    }
+
+    It 'publishes to Docker Hub only from the approved Production deployment with credentials kept alive through attestation' {
+        $deploy = $script:Workflow['deploy']
+        $deploy | Should -Match 'types: \[published\]'
+        $deploy | Should -Match 'environment: Production'
+        $deploy | Should -Match 'secrets\.DOCKERHUB_USERNAME'
+        $deploy | Should -Match 'secrets\.DOCKERHUB_TOKEN'
+        $deploy | Should -Match 'subject-name: \$\{\{ env\.IMAGE_REPOSITORY \}\}'
+        $deploy | Should -Match 'IMAGE_REPOSITORY: docker\.io/codebeltnet/soveraign'
+        # Deployment records publication evidence only; it never re-signs build provenance.
+        @([regex]::Matches($deploy, 'actions/attest@')).Count | Should -Be 1
+        @([regex]::Matches($deploy, 'push-to-registry: true')).Count | Should -Be 1
+        $deploy | Should -Match 'predicate-type: https://in-toto\.io/attestation/release/v0\.1'
+        $login = $deploy.IndexOf('docker login docker.io')
+        $verify = $deploy.IndexOf('-Command VerifyPublished')
+        $logout = $deploy.IndexOf('docker logout docker.io')
+        $login | Should -BeGreaterThan 0
+        $deploy.LastIndexOf('actions/attest@') | Should -BeGreaterThan $login
+        $verify | Should -BeGreaterThan $deploy.LastIndexOf('actions/attest@')
+        $logout | Should -BeGreaterThan $verify
+        $deploy.Substring($logout - 200, 200) | Should -Match 'if: \$\{\{ always\(\) \}\}'
+    }
+
+    It 'pins the reference Compose deployment and example to an exact Docker Hub release' {
+        Get-Content -LiteralPath $script:ComposePath -Raw | Should -Match 'image: \$\{SOVERAIGN_IMAGE:-docker\.io/codebeltnet/soveraign:0\.1\.0\}'
+        Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/agent.env.example') -Raw | Should -Match '(?m)^SOVERAIGN_IMAGE=docker\.io/codebeltnet/soveraign:0\.1\.0$'
     }
 }
 

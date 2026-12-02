@@ -1,0 +1,191 @@
+name: Deploy Docker Hub images
+
+# Approved publication: runs when a human publishes the draft GitHub Release, or via workflow_dispatch
+# from main to recover an interrupted publication. Reconstructs the exact verified OCI archive from the
+# release's durable assets, verifies it and its GitHub-signed build provenance from the originating
+# release.yml run, promotes it to Docker Hub without rebuilding, records publication evidence, and
+# verifies the result, including anonymous public pulls. Recovery never depends on Actions artifact
+# retention and never rebuilds a verified release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to recover (reuses its durable verified release assets only)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soveraign-production
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve approved published release and its durable assets
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      run-id: ${{ steps.resolve.outputs.run-id }}
+      deployment-sha: ${{ steps.resolve.outputs.deployment-sha }}
+    steps:
+      - name: Check out deployment tooling from main
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: main
+
+      - id: resolve
+        name: Resolve release identity, tag ancestry, release run, and asset inventory
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $deploymentSha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $deploymentSha -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Unable to resolve deployment tooling revision from main.'
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "deployment-sha=$deploymentSha" -Encoding utf8NoBOM
+          ./scripts/Invoke-SoveraignRelease.ps1 -Command Resolve -Tag $env:RELEASE_TAG -ResolvedDir resolved
+
+      - name: Preserve resolved release identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: resolved-release
+          path: resolved/*
+          retention-days: 7
+          if-no-files-found: error
+
+  verify:
+    name: Reconstruct and verify the durable OCI release archive and its build provenance
+    needs: [resolve]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - name: Check out pinned deployment tooling
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ needs.resolve.outputs.deployment-sha }}
+
+      - name: Install .NET SDK
+        uses: codebeltnet/install-dotnet@v3
+        with:
+          versionPrecision: patch
+
+      - name: Download resolved release identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: resolved-release
+          path: resolved
+
+      - name: Reconstruct archive from release assets and verify integrity, platforms, SBOM, and signed provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Restore -ResolvedDir resolved -ArtifactDir artifact
+
+      - name: Verify reconstructed OCI archive with the Codebelt verifier
+        uses: codebeltnet/oci-artifact-verify@v1
+        with:
+          archive-path: ${{ github.workspace }}/artifact/soveraign.oci.tar
+          checksum-path: ${{ github.workspace }}/artifact/soveraign.oci.tar.sha256
+          version: ${{ needs.resolve.outputs.version }}
+          revision: ${{ needs.resolve.outputs.sha }}
+
+  publish:
+    name: Promote verified OCI index to Docker Hub, record publication, and verify
+    needs: [resolve, verify]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    environment: Production
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      IMAGE_REPOSITORY: docker.io/codebeltnet/soveraign
+    steps:
+      - name: Check out pinned deployment tooling
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ needs.resolve.outputs.deployment-sha }}
+
+      - name: Download resolved release identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: resolved-release
+          path: resolved
+
+      - name: Reconstruct and re-verify the exact archive from durable release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/Invoke-SoveraignRelease.ps1 -Command Restore -ResolvedDir resolved -ArtifactDir artifact
+
+      - name: Install Skopeo
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+
+      # Credentials stay in ~/.docker/config.json for every registry operation in this job (Skopeo
+      # promotion, first-release repository resolution, actions/attest push-to-registry, and gh attestation
+      # verification) and are removed only by the final always() step.
+      - name: Authenticate to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo '::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must be configured on the Production environment.'
+            exit 1
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      - id: publish
+        name: Promote exact, minor, and major tags without rebuilding
+        shell: pwsh
+        run: |
+          $env:REGISTRY_AUTH_FILE = Join-Path $HOME '.docker/config.json'
+          ./scripts/Invoke-SoveraignRelease.ps1 -Command Publish -ResolvedDir resolved -ArtifactDir artifact -OutDir out
+
+      # Publication evidence, not build provenance: build provenance was signed by release.yml for the tagged
+      # commit and is verified above. This in-toto release attestation records that deploy.yml published the
+      # verified index to Docker Hub and is stored in Docker Hub (OCI referrers) and GitHub.
+      - name: Attest Docker Hub publication of the verified OCI index
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.publish.outputs.index-digest }}
+          predicate-type: https://in-toto.io/attestation/release/v0.1
+          predicate-path: ${{ steps.publish.outputs.publication-predicate }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Verify published manifests, public pulls, build provenance, and publication evidence
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:REGISTRY_AUTH_FILE = Join-Path $HOME '.docker/config.json'
+          ./scripts/Invoke-SoveraignRelease.ps1 -Command VerifyPublished -ResolvedDir resolved -OutDir out
+
+      - name: Remove Docker Hub credentials
+        if: ${{ always() }}
+        run: |
+          docker logout docker.io || true
+          rm -f "$HOME/.docker/config.json"

@@ -5,7 +5,7 @@ Soveraign adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 ## 1. Version Calculation
 
 - **Tooling:** Standalone `minver-cli` pinned in `.config/dotnet-tools.json` (no placeholder `.csproj` files).
-- **Source of truth:** Annotated or lightweight Git tags with the `v` prefix (for example, `v0.1.0`, `v1.0.0`).
+- **Source of truth:** Annotated or lightweight Git tags with the `v` prefix (for example, `v0.1.0`, `v1.0.0`). Release tags must equal `v` plus the MinVer-calculated version (enforced by `release.yml`).
 - **Command:** `pwsh -NoProfile -File ./scripts/Get-SoveraignVersion.ps1`
 - **CI requirement:** Workflows check out full Git history and tags (`fetch-depth: 0`, `fetch-tags: true`) so version calculation is deterministic.
 
@@ -67,13 +67,14 @@ Skeleton defaults in `/etc/soveraign/skel` (`.bashrc`, `.bash_profile`, `.tmux.c
 
 ## 3. OCI Image Tagging Policy
 
-Following Codebelt container conventions:
+Following Codebelt container conventions (full lifecycle in [docs/release.md](release.md)):
 
-- **Exact version tags:** Every release publishes an exact semantic version tag (e.g., `ghcr.io/codebeltnet/soveraign:0.1.0`) referencing a verified multi-architecture OCI index (`linux/amd64` + `linux/arm64`).
-- **Major-version convenience tags:** Supported via `scripts/Resolve-OciTagPlan.ps1 -IncludeMajorConvenienceTag` (e.g., `0` once the applicable release policy is enabled during promotion).
-- **Prerelease isolation:** Prerelease versions (e.g., `0.1.0-alpha.0.1`) publish only their exact prerelease tag and **never** overwrite stable or major-version convenience tags.
-- **No `:latest` tag:** Soveraign never generates or publishes `:latest`. Deployments should pin either exact release versions (`0.1.0`) or immutable digests (`@sha256:...`).
-- **Private registry initially:** Published privately to `ghcr.io/codebeltnet/soveraign` until public release is explicitly authorized.
+- **Registry:** Published publicly to Docker Hub only: `docker.io/codebeltnet/soveraign`.
+- **Semantic version tags:** Every stable release publishes `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH` (for example, `v0.1.0` → `0`, `0.1`, `0.1.0`). All three reference the same verified multi-architecture OCI index (`linux/amd64` + `linux/arm64`).
+- **Immutability and floating tags:** Exact version tags are immutable. `MAJOR.MINOR` and `MAJOR` float forward within their range and are never regressed by recovering an older release.
+- **Prerelease isolation:** Prerelease versions (for example, `0.2.0-rc.1`) publish only their complete version and **never** update floating tags.
+- **No `:latest` tag:** Soveraign never generates or publishes `:latest`, and never uses commit hashes, run identifiers, timestamps, or digests as version tags.
+- **Deliberate upgrades:** Pin deployments to an exact version (`0.1.0`) or an immutable digest (`0.1.0@sha256:...`). Floating tags are a convenience for discovery. Compose never replaces a running container unless the operator explicitly pulls and recreates it.
 
 ## 4. Breaking Changes and Migrations
 
