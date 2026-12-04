@@ -1,0 +1,22 @@
+# Optional Docker Compose override enabling native OpenSSH Server strictly on host loopback.
+#
+# Usage:
+#   docker compose -f docker/compose.yaml -f examples/compose.ssh.yml --env-file .env up -d
+#
+# Security boundary:
+# - Binds strictly to 127.0.0.1 on the Docker host (never exposes SSH on 0.0.0.0/public interfaces).
+# - Inside the container, sshd listens on 0.0.0.0 only so Docker's host-loopback port mapping
+#   can reach the container bridge interface; external hosts still cannot reach the port.
+# - Adds only SYS_CHROOT and AUDIT_WRITE required for OpenSSH privilege separation and PTY audit.
+# - Supply your public key via SOVERAIGN_SSH_AUTHORIZED_KEYS in your private .env (never a private key).
+services:
+  agent:
+    environment:
+      SOVERAIGN_SSH_ENABLED: "true"
+      SOVERAIGN_SSH_PORT: ${SOVERAIGN_SSH_PORT:-2222}
+      SOVERAIGN_SSH_LISTEN_ADDRESS: "0.0.0.0"
+    cap_add:
+      - SYS_CHROOT
+      - AUDIT_WRITE
+    ports:
+      - "127.0.0.1:${SOVERAIGN_SSH_PORT:-2222}:${SOVERAIGN_SSH_PORT:-2222}"
