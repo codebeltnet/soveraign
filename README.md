@@ -30,7 +30,7 @@ Soveraign is **not** another AI coding agent, custom harness, inference gateway,
 - **Linux foundation:** Single curated Ubuntu 26.04 LTS (`ubuntu:26.04`) image supporting native `linux/amd64` and `linux/arm64`, running as dedicated non-root user `agent` (`1000:1000`) with passwordless in-container `sudo`, `privileged: false`, `tini` signal handling, and `en_US.UTF-8` locale.
 - **Primary development stack:** .NET 10 LTS SDK, .NET 11 STS SDK, and PowerShell 7.
 - **Complementary stacks:** Node.js LTS & npm, Python 3, `uv`, Go, and C/C++ build tooling (`build-essential`, `cmake`, `ninja`).
-- **Developer & infrastructure CLI tooling:** `git`, `gh`, `ssh`, `tmux`, `curl`, `wget`, `jq`, `yq`, `rg`, `fd`, `fzf`, `bat`, `eza`, `nvim`, `lazygit`, `btop`, `starship`, `docker` CLI + `buildx` + `compose`, `kubectl`, and `helm`.
+- **Developer & infrastructure CLI tooling:** `git`, `gh`, `ssh` (`openssh-client` + optional disabled-by-default `openssh-server`), `iproute2`, `tmux`, `curl`, `wget`, `jq`, `yq`, `rg`, `fd`, `fzf`, `bat`, `eza`, `nvim`, `lazygit`, `btop`, `starship`, `skills` CLI, `docker` CLI + `buildx` + `compose`, `kubectl`, and `helm`.
 - **Official agent runtime provisioning (`soveraign-install-runtime`):** Explicit post-deployment installation, updates, and safe idempotent identity-first attribution configuration from official upstream channels into persistent `/home/agent` for:
   - `codex` (OpenAI Codex CLI)
   - `claude` (Anthropic Claude Code)
@@ -38,18 +38,23 @@ Soveraign is **not** another AI coding agent, custom harness, inference gateway,
   - `opencode` (OpenCode)
   - `copilot` (GitHub Copilot CLI)
   - `freebuff` (Freebuff)
-- **Instance-scoped persistence & simple remote operations:** Independently scoped Compose project and volumes per instance, ordinary SSH to the execution host, `docker exec`, persistent `tmux` sessions, and host-controlled pause/stop/kill/backup workflows — with no publicly exposed container ports and no vendor downloads on container startup.
+- **Codebelt Agentic skills provisioning (`soveraign-sync-skills`):** Default global provisioning, offline runtime reconciliation, complete tree integrity verification, and bounded 24-hour refresh of maintained [Codebelt Agentic](https://github.com/codebeltnet/agentic) skills (with explicit opt-out via `SOVERAIGN_CODEBELT_SKILLS_ENABLED=false`).
+- **Declarative Docker Compose & Kubernetes deployments:** First-class parity across Linux Docker hosts, **AMD64 Linux containers through Docker Desktop on Windows**, and native ARM64/AMD64 Kubernetes clusters — with instance-scoped named volumes (`docker/compose.yaml` plus standalone GitHub Release `compose.yml`, `compose.ssh.yml`, and `agent.env.example`), ordinary `.yml` Kubernetes manifests and optional private SSH Services ([kubernetes/README.md](kubernetes/README.md)), declarative Git identity and `git bot` alias reconciliation, durable private SSH connectivity ([docs/remote-connectivity.md](docs/remote-connectivity.md)), persistent `tmux` sessions, and operator-controlled lifecycle controls.
 
 ## Quick Start
 
 Released images are published on Docker Hub as a multi-architecture (`linux/amd64`, `linux/arm64`) image, with no GitHub account required:
 
 ```bash
-docker pull codebeltnet/soveraign:0.1.0
-gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.0 --repo codebeltnet/soveraign   # optional provenance check
+docker pull codebeltnet/soveraign:0.1.1
+gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.1 --repo codebeltnet/soveraign   # optional provenance check
 ```
 
-Every stable release publishes `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH` tags (for example `0`, `0.1`, `0.1.0`). There is never a `latest` tag. Pin an exact version or digest, and upgrade deliberately (see [docs/release.md](docs/release.md)).
+Every stable release publishes `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH` tags (for example `0`, `0.1`, `0.1.1`). There is never a `latest` tag. Pin an exact version or digest, and upgrade deliberately (see [docs/release.md](docs/release.md)).
+
+> **Deploying on Kubernetes or configuring durable private SSH?** Follow the self-contained **[Kubernetes Operator Guide](kubernetes/README.md)** and **[Remote SSH Connectivity Guide](docs/remote-connectivity.md)** using the version-aligned `.yml` assets published with each GitHub Release.
+>
+> **Deploying with Docker Compose (Linux or Docker Desktop on Windows)?** Download the standalone `compose.yml`, `compose.ssh.yml`, and `agent.env.example` release assets (or use `docker/compose.yaml` from a repository checkout) — Docker named volumes preserve Linux-native permissions and symlinks automatically. Native Windows agent environments remain outside this release's scope.
 
 ### 1. Configure an Instance (Outside Version Control)
 
@@ -99,6 +104,8 @@ pwsh -NoProfile -File ./scripts/Test-SoveraignContainer.ps1 -ImageTag docker.io/
 
 | Document | Scope |
 |---|---|
+| [Kubernetes Operator Guide](kubernetes/README.md) | Self-contained Kubernetes deployment, ConfigMaps, declarative Git identity, local storage, DNS `ndots: 1`, optional SSH, CRI-O capabilities, GitHub auth, Codebelt skills, Orca, upgrades, and recovery |
+| [Remote SSH Connectivity](docs/remote-connectivity.md) | `kubectl port-forward`, private LAN/LoadBalancer Services, WireGuard VPN, optional Tailscale Operator & host VPN, Docker Compose interface binding, `~/.ssh/config`, Orca, and firewall/ACL policy |
 | [Architecture & Principles](docs/architecture.md) | Governing principles, ubiquitous language, identity vs. subscription ownership, lifecycles, and ADRs |
 | [Public Compatibility Contract](docs/compatibility.md) | SemVer compatibility surface, environment variables, instance-scoped layout, and upgrade policy |
 | [Release Engineering & Distribution](docs/release.md) | Docker Hub distribution, semantic version tags, build-once release lifecycle, attestations, and operator prerequisites |

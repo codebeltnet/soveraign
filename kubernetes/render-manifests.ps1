@@ -1,0 +1,401 @@
+#requires -Version 7.0
+# Deterministically renders Soveraign Kubernetes manifests from the sibling .yml
+# templates into an output directory for operator inspection before kubectl apply.
+#
+# Validates all parameter values, preserves YAML types and quoting, rejects
+# unresolved placeholders and accidental private-key inputs, and never applies
+# changes to a cluster automatically.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string] $OutputDir,
+
+    [string] $SourceDir = $PSScriptRoot,
+    [string] $Namespace = 'soveraign',
+    [string] $InstanceName = 'soveraign-agent',
+    [string] $ImageVersion = '0.1.1',
+    [ValidateSet('amd64', 'arm64')]
+    [string] $TargetArch = 'arm64',
+    [string] $NodeName = '',
+
+    [string] $AgentName = 'agent',
+    [string] $AgentDisplayName = 'Soveraign Agent',
+    [string] $GitUserName = '',
+    [string] $GitUserEmail = '',
+    [string] $TimeZone = 'UTC',
+
+    [switch] $EnableSsh,
+    [int] $SshPort = 2222,
+    [string] $SshListenAddress = '127.0.0.1',
+    [string] $SshAuthorizedKeys = '',
+    [string] $SshAuthorizedKeysFile = '',
+
+    [switch] $IncludeSshService,
+    [ValidateSet('ClusterIP', 'LoadBalancer', 'NodePort')]
+    [string] $SshServiceType = 'ClusterIP',
+    [int] $SshServicePort = 0,
+    [string] $SshLoadBalancerClass = '',
+
+    [switch] $IncludeTailscaleSshService,
+    [string] $TailscaleHostname = '',
+    [string] $TailscaleTags = '',
+
+    [switch] $DisableCodebeltSkills,
+    [int] $SkillsRefreshIntervalSeconds = 86400,
+
+    [string] $CpuRequest = '500m',
+    [string] $MemoryRequest = '1Gi',
+    [string] $CpuLimit = '4',
+    [string] $MemoryLimit = '8Gi',
+
+    [string] $HomePvcName = '',
+    [string] $WorkspacePvcName = '',
+
+    [switch] $IncludeLocalStorage,
+    [string] $HostDataRoot = '',
+    [string] $StorageClassName = '',
+    [string] $HomeStorageSize = '20Gi',
+    [string] $WorkspaceStorageSize = '50Gi'
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Assert-Dns1123Label {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Value
+    )
+    if ($Value -cnotmatch '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$') {
+        throw "Invalid $Name '$Value'. Must be a lowercase DNS-1123 label (1-63 chars, [a-z0-9-], starting and ending with alphanumeric)."
+    }
+}
+
+function Assert-NoControlChars {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Value,
+        [switch] $AllowNewlines
+    )
+    $pattern = if ($AllowNewlines) { '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]' } else { '[\x00-\x1F\x7F]' }
+    if ($Value -match $pattern) {
+        throw "Invalid $Name. Control characters are not permitted."
+    }
+}
+
+function Assert-KubernetesQuantity {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Value
+    )
+    if ($Value -cnotmatch '^[0-9]+(\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$') {
+        throw "Invalid $Name '$Value'. Expected a positive Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi)."
+    }
+}
+
+function ConvertTo-YamlDoubleQuoted {
+    param([AllowEmptyString()][string] $Value)
+    $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r`n", "`n").Replace("`r", "`n").Replace("`n", '\n')
+    "`"$escaped`""
+}
+
+function Resolve-AuthorizedKeys {
+    param(
+        [string] $Inline,
+        [string] $FilePath
+    )
+
+    $combined = [System.Collections.Generic.List[string]]::new()
+    if ($Inline) {
+        $combined.Add($Inline)
+    }
+    if ($FilePath) {
+        if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+            throw "SshAuthorizedKeysFile '$FilePath' does not exist."
+        }
+        $combined.Add((Get-Content -LiteralPath $FilePath -Raw))
+    }
+
+    $raw = ($combined -join "`n") -replace "`r`n", "`n" -replace "`r", "`n"
+    if ($raw -match 'BEGIN\s+[A-Z0-9 ]*PRIVATE KEY') {
+        throw 'Refusing to place a private SSH key in ConfigMap data. Supply only the public key (*.pub).'
+    }
+
+    $pubKeyPattern = '^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]+(?:\s+[^\x00-\x1F\x7F]+)?$'
+    $validLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in ($raw -split "`n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or $trimmed.StartsWith('#')) {
+            continue
+        }
+        if ($trimmed -cnotmatch $pubKeyPattern) {
+            throw "Invalid SSH public key entry in SshAuthorizedKeys: '$trimmed'. Expected an OpenSSH public key (for example ssh-ed25519 AAAA...)."
+        }
+        $validLines.Add($trimmed)
+    }
+
+    ($validLines -join "`n")
+}
+
+function Invoke-TemplateSubstitution {
+    param(
+        [Parameter(Mandatory)][string] $TemplatePath,
+        [Parameter(Mandatory)][hashtable] $Tokens
+    )
+
+    if (-not (Test-Path -LiteralPath $TemplatePath -PathType Leaf)) {
+        throw "Required Kubernetes manifest template '$TemplatePath' not found."
+    }
+
+    $content = (Get-Content -LiteralPath $TemplatePath -Raw) -replace "`r`n", "`n"
+    foreach ($key in $Tokens.Keys) {
+        $content = $content.Replace("{{$key}}", [string]$Tokens[$key])
+    }
+
+    $unresolved = [regex]::Matches($content, '\{\{[A-Z0-9_]+\}\}')
+    if ($unresolved.Count -gt 0) {
+        $missing = ($unresolved | ForEach-Object Value | Sort-Object -Unique) -join ', '
+        throw "Unresolved placeholder(s) remaining in '$(Split-Path -Leaf $TemplatePath)': $missing"
+    }
+
+    $content
+}
+
+# Validate required identifiers and parameters
+Assert-Dns1123Label -Name 'Namespace' -Value $Namespace
+Assert-Dns1123Label -Name 'InstanceName' -Value $InstanceName
+
+# Allow exact SemVer (with optional prerelease) or exact SemVer@sha256:...; never :latest
+if ($ImageVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:@sha256:[0-9a-f]{64})?$') {
+    throw "Invalid ImageVersion '$ImageVersion'. Pin an exact semantic version (for example 0.1.1) or immutable digest; floating tags like latest are rejected."
+}
+
+if ($NodeName) {
+    if ($NodeName -cnotmatch '^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$') {
+        throw "Invalid NodeName '$NodeName'. Expected a valid Kubernetes node hostname (DNS-1123 subdomain)."
+    }
+}
+
+Assert-NoControlChars -Name 'AgentName' -Value $AgentName
+if (-not $AgentName.Trim()) { throw 'AgentName must not be empty.' }
+Assert-NoControlChars -Name 'AgentDisplayName' -Value $AgentDisplayName
+if (-not $AgentDisplayName.Trim()) { throw 'AgentDisplayName must not be empty.' }
+Assert-NoControlChars -Name 'GitUserName' -Value $GitUserName
+Assert-NoControlChars -Name 'GitUserEmail' -Value $GitUserEmail
+if (([bool]$GitUserName.Trim()) -xor ([bool]$GitUserEmail.Trim())) {
+    throw 'Both GitUserName and GitUserEmail must be specified together so Soveraign configures global Git identity and the git bot alias consistently.'
+}
+if ($GitUserEmail -and $GitUserEmail -notmatch '^[^@\s]+@[^@\s]+$') {
+    throw "Invalid GitUserEmail '$GitUserEmail'."
+}
+if ($TimeZone -cnotmatch '^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$') {
+    throw "Invalid TimeZone '$TimeZone'. Expected an IANA timezone such as UTC or Europe/Copenhagen."
+}
+
+if ($SshPort -lt 1 -or $SshPort -gt 65535) {
+    throw "Invalid SshPort '$SshPort'. Expected an integer between 1 and 65535."
+}
+if ($SshListenAddress -cnotmatch '^[0-9A-Fa-f:.]+$') {
+    throw "Invalid SshListenAddress '$SshListenAddress'. Expected an IPv4/IPv6 listen address (default 127.0.0.1)."
+}
+if ($IncludeSshService -and $IncludeTailscaleSshService) {
+    throw 'IncludeSshService and IncludeTailscaleSshService are mutually exclusive. Choose either the generic Kubernetes Service or the Tailscale Service.'
+}
+if (($IncludeSshService -or $IncludeTailscaleSshService) -and -not $EnableSsh) {
+    throw 'Rendering an SSH Kubernetes Service requires -EnableSsh.'
+}
+if (($IncludeSshService -or $IncludeTailscaleSshService) -and ($SshListenAddress -cmatch '^127\.' -or $SshListenAddress -ceq '::1')) {
+    throw "Kubernetes SSH Services route traffic to the Pod IP and cannot reach loopback '$SshListenAddress'. Pass an explicit network-accessible listener address such as -SshListenAddress 0.0.0.0."
+}
+$effectiveSshServicePort = if ($SshServicePort -eq 0) { $SshPort } else { $SshServicePort }
+if ($effectiveSshServicePort -lt 1 -or $effectiveSshServicePort -gt 65535) {
+    throw "Invalid SshServicePort '$effectiveSshServicePort'. Expected an integer between 1 and 65535."
+}
+if ($SshLoadBalancerClass) {
+    if (-not $IncludeSshService -or $SshServiceType -cne 'LoadBalancer') {
+        throw 'SshLoadBalancerClass is valid only with -IncludeSshService and -SshServiceType LoadBalancer.'
+    }
+    if ($SshLoadBalancerClass -cnotmatch '^[a-z0-9]([-a-z0-9./]{0,251}[a-z0-9])?$') {
+        throw "Invalid SshLoadBalancerClass '$SshLoadBalancerClass'."
+    }
+}
+$effectiveTailscaleHostname = if ($TailscaleHostname) { $TailscaleHostname } else { $InstanceName }
+if ($IncludeTailscaleSshService) {
+    Assert-Dns1123Label -Name 'TailscaleHostname' -Value $effectiveTailscaleHostname
+    if ($TailscaleTags -and $TailscaleTags -cnotmatch '^tag:[A-Za-z0-9-]+(,tag:[A-Za-z0-9-]+)*$') {
+        throw "Invalid TailscaleTags '$TailscaleTags'. Expected comma-separated Tailscale tags (for example tag:soveraign-ssh)."
+    }
+}
+$resolvedAuthorizedKeys = Resolve-AuthorizedKeys -Inline $SshAuthorizedKeys -FilePath $SshAuthorizedKeysFile
+
+if ($SkillsRefreshIntervalSeconds -lt 0) {
+    throw "Invalid SkillsRefreshIntervalSeconds '$SkillsRefreshIntervalSeconds'. Must be 0 or a positive integer."
+}
+
+Assert-KubernetesQuantity -Name 'CpuRequest' -Value $CpuRequest
+Assert-KubernetesQuantity -Name 'MemoryRequest' -Value $MemoryRequest
+Assert-KubernetesQuantity -Name 'CpuLimit' -Value $CpuLimit
+Assert-KubernetesQuantity -Name 'MemoryLimit' -Value $MemoryLimit
+
+$configMapName = "$InstanceName-config"
+$sshServiceName = "$InstanceName-ssh"
+$effectiveHomePvc = if ($HomePvcName) { $HomePvcName } else { "$InstanceName-home" }
+$effectiveWorkspacePvc = if ($WorkspacePvcName) { $WorkspacePvcName } else { "$InstanceName-workspace" }
+Assert-Dns1123Label -Name 'ConfigMapName' -Value $configMapName
+Assert-Dns1123Label -Name 'HomePvcName' -Value $effectiveHomePvc
+Assert-Dns1123Label -Name 'WorkspacePvcName' -Value $effectiveWorkspacePvc
+if ($IncludeSshService -or $IncludeTailscaleSshService) {
+    Assert-Dns1123Label -Name 'SshServiceName' -Value $sshServiceName
+}
+
+$homePvName = "$Namespace-$effectiveHomePvc-pv"
+$workspacePvName = "$Namespace-$effectiveWorkspacePvc-pv"
+$hostHomePath = ''
+$hostWorkspacePath = ''
+if ($IncludeLocalStorage) {
+    if (-not $NodeName) {
+        throw 'IncludeLocalStorage requires -NodeName because Kubernetes local PersistentVolumes must specify nodeAffinity.'
+    }
+    if (-not $HostDataRoot) {
+        throw 'IncludeLocalStorage requires -HostDataRoot (an absolute Linux path such as /srv/soveraign/my-instance).'
+    }
+    if ($HostDataRoot -cnotmatch '^/[A-Za-z0-9._/-]+$' -or $HostDataRoot -match '(^|/)\.\.(/|$)' -or $HostDataRoot -ceq '/') {
+        throw "Invalid HostDataRoot '$HostDataRoot'. Expected a clean absolute Linux directory path without '..'."
+    }
+    if ($StorageClassName) {
+        Assert-Dns1123Label -Name 'StorageClassName' -Value $StorageClassName
+    }
+    Assert-KubernetesQuantity -Name 'HomeStorageSize' -Value $HomeStorageSize
+    Assert-KubernetesQuantity -Name 'WorkspaceStorageSize' -Value $WorkspaceStorageSize
+    Assert-Dns1123Label -Name 'HomePvName' -Value $homePvName
+    Assert-Dns1123Label -Name 'WorkspacePvName' -Value $workspacePvName
+
+    $trimmedRoot = $HostDataRoot.TrimEnd('/')
+    $hostHomePath = "$trimmedRoot/home"
+    $hostWorkspacePath = "$trimmedRoot/workspace"
+}
+
+$nodeHostnameSelector = if ($NodeName) {
+    "        kubernetes.io/hostname: $(ConvertTo-YamlDoubleQuoted $NodeName)`n"
+}
+else {
+    ''
+}
+
+$sshCapabilitiesBlock = if ($EnableSsh) {
+    "            capabilities:`n              add:`n                - SYS_CHROOT`n                - AUDIT_WRITE`n"
+}
+else {
+    ''
+}
+
+$sshContainerPortsBlock = if ($EnableSsh) {
+    "          ports:`n            - name: ssh`n              containerPort: $SshPort`n              protocol: TCP`n"
+}
+else {
+    ''
+}
+
+$sshLoadBalancerClassBlock = if ($SshLoadBalancerClass) {
+    "  loadBalancerClass: $(ConvertTo-YamlDoubleQuoted $SshLoadBalancerClass)`n"
+}
+else {
+    ''
+}
+
+$tailscaleTagsBlock = if ($TailscaleTags) {
+    "    tailscale.com/tags: $(ConvertTo-YamlDoubleQuoted $TailscaleTags)`n"
+}
+else {
+    ''
+}
+
+$tokens = @{
+    SOVERAIGN_NAMESPACE                             = $Namespace
+    SOVERAIGN_INSTANCE_NAME                         = $InstanceName
+    SOVERAIGN_CONFIGMAP_NAME                        = $configMapName
+    SOVERAIGN_SSH_SERVICE_NAME                      = $sshServiceName
+    SOVERAIGN_SSH_SERVICE_TYPE                      = $SshServiceType
+    SOVERAIGN_SSH_SERVICE_PORT                      = $effectiveSshServicePort.ToString()
+    SOVERAIGN_SSH_PORT                              = $SshPort.ToString()
+    SOVERAIGN_SSH_LOAD_BALANCER_CLASS               = $sshLoadBalancerClassBlock
+    SOVERAIGN_SSH_CONTAINER_PORTS                   = $sshContainerPortsBlock
+    SOVERAIGN_TAILSCALE_HOSTNAME_QUOTED             = ConvertTo-YamlDoubleQuoted $effectiveTailscaleHostname
+    SOVERAIGN_TAILSCALE_TAGS_ANNOTATION             = $tailscaleTagsBlock
+    SOVERAIGN_IMAGE_VERSION                         = $ImageVersion
+    SOVERAIGN_TARGET_ARCH                           = $TargetArch
+    SOVERAIGN_NODE_HOSTNAME_SELECTOR                = $nodeHostnameSelector
+    SOVERAIGN_SSH_CAPABILITIES                      = $sshCapabilitiesBlock
+    SOVERAIGN_HOME_PVC                              = $effectiveHomePvc
+    SOVERAIGN_WORKSPACE_PVC                         = $effectiveWorkspacePvc
+    SOVERAIGN_HOME_PV                               = $homePvName
+    SOVERAIGN_WORKSPACE_PV                          = $workspacePvName
+    SOVERAIGN_HOME_STORAGE_SIZE                     = $HomeStorageSize
+    SOVERAIGN_WORKSPACE_STORAGE_SIZE                = $WorkspaceStorageSize
+    SOVERAIGN_STORAGE_CLASS_QUOTED                  = ConvertTo-YamlDoubleQuoted $StorageClassName
+    SOVERAIGN_HOST_HOME_PATH_QUOTED                 = ConvertTo-YamlDoubleQuoted $hostHomePath
+    SOVERAIGN_HOST_WORKSPACE_PATH_QUOTED            = ConvertTo-YamlDoubleQuoted $hostWorkspacePath
+    SOVERAIGN_NODE_NAME_QUOTED                      = ConvertTo-YamlDoubleQuoted $NodeName
+    SOVERAIGN_INSTANCE_NAME_QUOTED                  = ConvertTo-YamlDoubleQuoted $InstanceName
+    SOVERAIGN_AGENT_NAME_QUOTED                     = ConvertTo-YamlDoubleQuoted $AgentName
+    SOVERAIGN_AGENT_DISPLAY_NAME_QUOTED             = ConvertTo-YamlDoubleQuoted $AgentDisplayName
+    SOVERAIGN_GIT_USER_NAME_QUOTED                  = ConvertTo-YamlDoubleQuoted $GitUserName
+    SOVERAIGN_GIT_USER_EMAIL_QUOTED                 = ConvertTo-YamlDoubleQuoted $GitUserEmail
+    SOVERAIGN_TZ_QUOTED                             = ConvertTo-YamlDoubleQuoted $TimeZone
+    SOVERAIGN_SSH_ENABLED_QUOTED                    = ConvertTo-YamlDoubleQuoted $(if ($EnableSsh) { 'true' } else { 'false' })
+    SOVERAIGN_SSH_PORT_QUOTED                       = ConvertTo-YamlDoubleQuoted $SshPort.ToString()
+    SOVERAIGN_SSH_LISTEN_ADDRESS_QUOTED             = ConvertTo-YamlDoubleQuoted $SshListenAddress
+    SOVERAIGN_SSH_AUTHORIZED_KEYS_QUOTED            = ConvertTo-YamlDoubleQuoted $resolvedAuthorizedKeys
+    SOVERAIGN_CODEBELT_SKILLS_ENABLED_QUOTED        = ConvertTo-YamlDoubleQuoted $(if ($DisableCodebeltSkills) { 'false' } else { 'true' })
+    SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS_QUOTED = ConvertTo-YamlDoubleQuoted $SkillsRefreshIntervalSeconds.ToString()
+    SOVERAIGN_CPU_REQUEST_QUOTED                    = ConvertTo-YamlDoubleQuoted $CpuRequest
+    SOVERAIGN_MEMORY_REQUEST_QUOTED                 = ConvertTo-YamlDoubleQuoted $MemoryRequest
+    SOVERAIGN_CPU_LIMIT_QUOTED                      = ConvertTo-YamlDoubleQuoted $CpuLimit
+    SOVERAIGN_MEMORY_LIMIT_QUOTED                   = ConvertTo-YamlDoubleQuoted $MemoryLimit
+}
+
+$resolvedSourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
+$fullOutputDir = [System.IO.Path]::GetFullPath($OutputDir)
+if ($fullOutputDir -ieq $resolvedSourceDir) {
+    throw 'OutputDir must be separate from SourceDir so source templates are never overwritten in place.'
+}
+
+New-Item -ItemType Directory -Path $fullOutputDir -Force | Out-Null
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+$manifestsToRender = [System.Collections.Generic.List[string]]::new()
+$manifestsToRender.Add('configmap.yml')
+if ($IncludeLocalStorage) {
+    $manifestsToRender.Add('local-storage.yml')
+}
+$manifestsToRender.Add('soveraign.yml')
+if ($IncludeSshService) {
+    $manifestsToRender.Add('ssh-service.yml')
+}
+if ($IncludeTailscaleSshService) {
+    $manifestsToRender.Add('ssh-service-tailscale.yml')
+}
+
+$renderedPaths = [System.Collections.Generic.List[string]]::new()
+foreach ($fileName in $manifestsToRender) {
+    $srcPath = Join-Path $resolvedSourceDir $fileName
+    $rendered = Invoke-TemplateSubstitution -TemplatePath $srcPath -Tokens $tokens
+    # If a release asset already stamped a fixed image tag in soveraign.yml and caller explicitly passed -ImageVersion,
+    # replace the pinned tag cleanly so explicit overrides always work consistently.
+    if ($fileName -ceq 'soveraign.yml' -and $PSBoundParameters.ContainsKey('ImageVersion')) {
+        $rendered = [regex]::Replace(
+            $rendered,
+            '(?m)^(\s*image:\s*docker\.io/codebeltnet/soveraign:)[^\s]+$',
+            "`${1}$ImageVersion"
+        )
+    }
+    $dstPath = Join-Path $fullOutputDir $fileName
+    [System.IO.File]::WriteAllText($dstPath, $rendered, $utf8NoBom)
+    $renderedPaths.Add($dstPath)
+}
+
+Write-Host "Rendered $($renderedPaths.Count) Kubernetes manifest(s) into '$fullOutputDir':"
+foreach ($p in $renderedPaths) {
+    Write-Host "  - $p"
+}
+Write-Host 'Inspect the rendered YAML files before applying them with kubectl apply.'

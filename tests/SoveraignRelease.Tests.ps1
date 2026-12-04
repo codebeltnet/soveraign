@@ -933,6 +933,74 @@ Describe 'Tagged release lifecycle' {
             # A part size that divides the archive exactly yields no empty trailing piece.
             $exact = Split-SoveraignReleaseArchive -ArchivePath (Join-Path $script:Out 'soveraign.oci.tar') -Destination (Join-Path $TestDrive "exact-$([guid]::NewGuid().ToString('N'))") -PartSize $record.archive.bytes
             @($exact).Count | Should -Be 1
+
+            # Version-aligned Kubernetes and Compose deployment assets are stamped with the exact release image version and recorded.
+            @($split['kubernetesAssets']).Count | Should -Be 7
+            @($split['composeAssets']).Count | Should -Be 3
+            Get-Content -LiteralPath (Join-Path $assets 'soveraign.yml') -Raw | Should -Match 'image:\s*docker\.io/codebeltnet/soveraign:0\.1\.0'
+            Get-Content -LiteralPath (Join-Path $assets 'ssh-service.yml') -Raw | Should -Match 'kind:\s*Service'
+            Get-Content -LiteralPath (Join-Path $assets 'ssh-service-tailscale.yml') -Raw | Should -Match 'loadBalancerClass:\s*tailscale'
+            Get-Content -LiteralPath (Join-Path $assets 'render-manifests.ps1') -Raw | Should -Match '\$ImageVersion\s*=\s*''0\.1\.0'''
+            Get-Content -LiteralPath (Join-Path $assets 'render-manifests.sh') -Raw | Should -Match 'IMAGE_VERSION="0\.1\.0"'
+            Get-Content -LiteralPath (Join-Path $assets 'compose.yml') -Raw | Should -Match 'image:\s*\$\{SOVERAIGN_IMAGE:-docker\.io/codebeltnet/soveraign:0\.1\.0\}'
+            Get-Content -LiteralPath (Join-Path $assets 'compose.ssh.yml') -Raw | Should -Match 'SOVERAIGN_SSH_BIND_ADDRESS'
+            Get-Content -LiteralPath (Join-Path $assets 'agent.env.example') -Raw | Should -Match '(?m)^SOVERAIGN_IMAGE=docker\.io/codebeltnet/soveraign:0\.1\.0$'
+            $defaultExport = Export-SoveraignKubernetesAssets -Version '0.1.1' -Destination (Join-Path $TestDrive "k8s-default-export-$([guid]::NewGuid().ToString('N'))")
+            @($defaultExport).Count | Should -Be 7
+            $defaultComposeExport = Export-SoveraignComposeAssets -Version '0.1.1' -Destination (Join-Path $TestDrive "compose-default-export-$([guid]::NewGuid().ToString('N'))")
+            @($defaultComposeExport).Count | Should -Be 3
+        }
+
+        It 'rejects missing or unaligned Kubernetes and Compose release assets during export' {
+            $emptySrc = Join-Path $TestDrive "k8s-empty-$([guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $emptySrc -Force | Out-Null
+            { Export-SoveraignKubernetesAssets -Version '0.1.1' -Destination (Join-Path $TestDrive 'k8s-out-1') -SourceDir $emptySrc } | Should -Throw "*'configmap.yml' is missing*"
+
+            $badSrc = Join-Path $TestDrive "k8s-bad-$([guid]::NewGuid().ToString('N'))"
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'kubernetes') -Destination $badSrc -Recurse
+            'apiVersion: apps/v1' | Set-Content -LiteralPath (Join-Path $badSrc 'soveraign.yml') -Encoding utf8NoBOM
+            { Export-SoveraignKubernetesAssets -Version '0.1.1' -Destination (Join-Path $TestDrive 'k8s-out-2') -SourceDir $badSrc } | Should -Throw '*does not reference expected release image*'
+
+            { Export-SoveraignComposeAssets -Version '0.1.1' -Destination (Join-Path $TestDrive 'cmp-out-1') -ExamplesDir $emptySrc } | Should -Throw "*'agent.env.example' is missing*"
+
+            $badCompose = Join-Path $TestDrive "bad-compose-$([guid]::NewGuid().ToString('N')).yaml"
+            'services: {}' | Set-Content -LiteralPath $badCompose -Encoding utf8NoBOM
+            { Export-SoveraignComposeAssets -Version '0.1.1' -Destination (Join-Path $TestDrive 'cmp-out-2') -ComposePath $badCompose } | Should -Throw "*Compose release asset 'compose.yml' does not reference expected release image*"
+
+            $badExamples = Join-Path $TestDrive "bad-examples-$([guid]::NewGuid().ToString('N'))"
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'examples') -Destination $badExamples -Recurse
+            'SOVERAIGN_IMAGE=other/image:1.0.0' | Set-Content -LiteralPath (Join-Path $badExamples 'agent.env.example') -Encoding utf8NoBOM
+            { Export-SoveraignComposeAssets -Version '0.1.1' -Destination (Join-Path $TestDrive 'cmp-out-3') -ExamplesDir $badExamples } | Should -Throw "*Compose release asset 'agent.env.example' does not reference expected release image*"
+        }
+
+        It 'accepts legacy v0.1.0 release records without kubernetesAssets or composeAssets and rejects malformed deployment asset inventories' {
+            $null = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Out -Revision $script:Rev -RunId '777' -RunAttempt '1'
+            $split = Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir (Join-Path $script:Out 'assets') -PartSizeBytes 4096
+
+            $legacy = ConvertFrom-Json (ConvertTo-Json $split -Depth 32) -AsHashtable
+            $legacy.Remove('kubernetesAssets')
+            $legacy.Remove('composeAssets')
+            Assert-SoveraignReleaseRecord -Record $legacy -Tag 'v0.1.0' -Commit $script:Rev
+
+            foreach ($change in @(
+                    { param($r) $r['kubernetesAssets'] = @() },
+                    { param($r) $r['kubernetesAssets'][0]['sha256'] = 'bad' },
+                    { param($r) $r['kubernetesAssets'][0]['name'] = 'unexpected.yml' }
+                )) {
+                $copy = ConvertFrom-Json (ConvertTo-Json $split -Depth 32) -AsHashtable
+                & $change $copy
+                { Assert-SoveraignReleaseRecord -Record $copy -Tag 'v0.1.0' -Commit $script:Rev } | Should -Throw '*(kubernetesAssets)*'
+            }
+
+            foreach ($change in @(
+                    { param($r) $r['composeAssets'] = @() },
+                    { param($r) $r['composeAssets'][0]['sha256'] = 'bad' },
+                    { param($r) $r['composeAssets'][0]['name'] = 'unexpected.yml' }
+                )) {
+                $copy = ConvertFrom-Json (ConvertTo-Json $split -Depth 32) -AsHashtable
+                & $change $copy
+                { Assert-SoveraignReleaseRecord -Record $copy -Tag 'v0.1.0' -Commit $script:Rev } | Should -Throw '*(composeAssets)*'
+            }
         }
 
         It 'refuses to split unverified archives, into used directories, or above the per-file limit' {
@@ -1067,6 +1135,16 @@ Describe 'Tagged release lifecycle' {
             Copy-Item -LiteralPath $script:Assets -Destination $altered -Recurse
             'tampered' | Set-Content -LiteralPath (Join-Path $altered 'soveraign.oci.part001')
             { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $altered -Repository 'r' -Revision $script:Rev } | Should -Throw "*piece 'soveraign.oci.part001' does not match the release record*"
+
+            $alteredK8s = Join-Path $TestDrive "altered-k8s-$([guid]::NewGuid().ToString('N'))"
+            Copy-Item -LiteralPath $script:Assets -Destination $alteredK8s -Recurse
+            'tampered' | Set-Content -LiteralPath (Join-Path $alteredK8s 'soveraign.yml')
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $alteredK8s -Repository 'r' -Revision $script:Rev } | Should -Throw "*Kubernetes release asset 'soveraign.yml' does not match the release record*"
+
+            $alteredCompose = Join-Path $TestDrive "altered-compose-$([guid]::NewGuid().ToString('N'))"
+            Copy-Item -LiteralPath $script:Assets -Destination $alteredCompose -Recurse
+            'tampered' | Set-Content -LiteralPath (Join-Path $alteredCompose 'compose.yml')
+            { Invoke-SoveraignDraftRelease -Tag 'v0.1.0' -AssetsDir $alteredCompose -Repository 'r' -Revision $script:Rev } | Should -Throw "*Compose release asset 'compose.yml' does not match the release record*"
             $script:GhCalls.Count | Should -Be 0
         }
 
@@ -1250,6 +1328,15 @@ Describe 'Approved publication lifecycle' {
             { Assert-SoveraignReleaseRecord -Record $record -Tag 'v0.1.0' -Commit $script:OtherRev } | Should -Throw '*(sourceCommit)*'
             $record['platforms'][0]['sbomDigest'] = 'bad'
             { Assert-SoveraignReleaseRecord -Record $record -Tag 'v0.1.0' -Commit $script:Rev } | Should -Throw '*(platforms)*'
+        }
+
+        It 'refuses a published release whose Kubernetes or Compose asset digest differs from the release record' {
+            (Get-TestReleaseAsset 'soveraign.yml')['digest'] = 'sha256:' + ('9' * 64)
+            { Invoke-TestResolve } | Should -Throw "*Published release asset 'soveraign.yml' does not match the deployment asset recorded in the release record*"
+
+            Reset-TestGitHub
+            (Get-TestReleaseAsset 'compose.yml')['digest'] = 'sha256:' + ('8' * 64)
+            { Invoke-TestResolve } | Should -Throw "*Published release asset 'compose.yml' does not match the deployment asset recorded in the release record*"
         }
     }
 

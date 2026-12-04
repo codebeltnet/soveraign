@@ -28,6 +28,7 @@ ARG LAZYGIT_VERSION=0.66.3
 ARG STARSHIP_VERSION=1.27.0
 ARG KUBECTL_VERSION=1.37.3
 ARG HELM_VERSION=4.3.2
+ARG SKILLS_CLI_VERSION=1.5.26
 
 # Official AI agent runtimes are intentionally excluded from the reusable OCI image
 # and provisioned post-deployment into persistent user-controlled locations via
@@ -67,6 +68,7 @@ RUN apt-get update \
         fzf \
         git \
         gnupg \
+        iproute2 \
         jq \
         less \
         libgcc-s1 \
@@ -80,6 +82,7 @@ RUN apt-get update \
         neovim \
         ninja-build \
         openssh-client \
+        openssh-server \
         pkg-config \
         python3 \
         python3-pip \
@@ -100,6 +103,8 @@ RUN apt-get update \
     && update-locale LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && ln -sf /usr/bin/batcat /usr/local/bin/bat \
+    && rm -f /etc/ssh/ssh_host_* \
+    && install -d -m 0755 /run/sshd \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Official Docker CLI, Buildx, and Compose plugins (CLI only; no daemon installed)
@@ -144,6 +149,8 @@ RUN set -eux; \
     esac; \
     curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
         | tar -xJ --strip-components=1 -C /usr/local; \
+    npm install -g --no-audit --no-fund "skills@${SKILLS_CLI_VERSION}"; \
+    npm cache clean --force; \
     curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_ARCH}.tar.gz" \
         | tar -xz --strip-components=1 -C /usr/local/bin "uv-${UV_ARCH}/uv" "uv-${UV_ARCH}/uvx"; \
     curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" \
@@ -189,6 +196,7 @@ RUN set -eux; \
         groupadd --gid "${AGENT_GID}" "${AGENT_USER}"; \
     fi; \
     useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --groups sudo --create-home --home-dir "/home/${AGENT_USER}" --shell /bin/bash "${AGENT_USER}"; \
+    usermod -p '*' "${AGENT_USER}"; \
     printf '%s ALL=(ALL) NOPASSWD:ALL\n' "${AGENT_USER}" > "/etc/sudoers.d/${AGENT_USER}"; \
     chmod 0440 "/etc/sudoers.d/${AGENT_USER}"; \
     visudo -cf "/etc/sudoers.d/${AGENT_USER}"; \
@@ -198,20 +206,56 @@ RUN set -eux; \
         "/home/${AGENT_USER}/.config" \
         "/home/${AGENT_USER}/.cache" \
         "/home/${AGENT_USER}/.agent" \
+        "/home/${AGENT_USER}/.agents/skills" \
         /workspace \
         /etc/soveraign/skel \
         /etc/soveraign/identity; \
     chown -R "${AGENT_UID}:${AGENT_GID}" "/home/${AGENT_USER}" /workspace
 
-# 8. Entrypoint, post-deployment runtime installer, and default user skeleton
+# 8. Entrypoint, post-deployment runtime installer, Codebelt skills sync, SSH environment, and default user skeleton
 COPY docker/entrypoint.sh /usr/local/bin/soveraign-entrypoint
 COPY docker/scripts/soveraign-install-runtime /usr/local/bin/soveraign-install-runtime
+COPY docker/scripts/soveraign-sync-skills /usr/local/bin/soveraign-sync-skills
 COPY docker/skel /etc/soveraign/skel
 
 RUN set -eux; \
-    sed -i 's/\r$//' /usr/local/bin/soveraign-entrypoint /usr/local/bin/soveraign-install-runtime; \
+    sed -i 's/\r$//' \
+        /usr/local/bin/soveraign-entrypoint \
+        /usr/local/bin/soveraign-install-runtime \
+        /usr/local/bin/soveraign-sync-skills; \
     find /etc/soveraign/skel -type f -exec sed -i 's/\r$//' {} +; \
-    chmod 0755 /usr/local/bin/soveraign-entrypoint /usr/local/bin/soveraign-install-runtime
+    chmod 0755 \
+        /usr/local/bin/soveraign-entrypoint \
+        /usr/local/bin/soveraign-install-runtime \
+        /usr/local/bin/soveraign-sync-skills; \
+    printf '%s\n' \
+        'LANG="en_US.UTF-8"' \
+        'LC_ALL="en_US.UTF-8"' \
+        'LANGUAGE="en_US:en"' \
+        'DOTNET_ROOT="/usr/share/dotnet"' \
+        'DOTNET_CLI_TELEMETRY_OPTOUT="1"' \
+        'DOTNET_NOLOGO="1"' \
+        'GOROOT="/usr/local/go"' \
+        'POWERSHELL_TELEMETRY_OPTOUT="1"' \
+        'POWERSHELL_UPDATECHECK="Off"' \
+        "NPM_CONFIG_PREFIX=\"/home/${AGENT_USER}/.local/npm-global\"" \
+        "GOPATH=\"/home/${AGENT_USER}/.local/share/go\"" \
+        "PATH=\"/home/${AGENT_USER}/.local/bin:/home/${AGENT_USER}/.local/npm-global/bin:/home/${AGENT_USER}/.dotnet/tools:/home/${AGENT_USER}/.local/share/go/bin:/usr/local/go/bin:/usr/share/dotnet:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"" \
+        > /etc/environment; \
+    printf '%s\n' \
+        '# Soveraign login shell environment' \
+        'export DOTNET_ROOT=/usr/share/dotnet' \
+        'export DOTNET_CLI_TELEMETRY_OPTOUT=1' \
+        'export DOTNET_NOLOGO=1' \
+        'export GOROOT=/usr/local/go' \
+        'export POWERSHELL_TELEMETRY_OPTOUT=1' \
+        'export POWERSHELL_UPDATECHECK=Off' \
+        'export NPM_CONFIG_PREFIX="${HOME}/.local/npm-global"' \
+        'export GOPATH="${HOME}/.local/share/go"' \
+        'export PATH="${HOME}/.local/bin:${HOME}/.local/npm-global/bin:${HOME}/.dotnet/tools:${HOME}/.local/share/go/bin:/usr/local/go/bin:/usr/share/dotnet:${PATH}"' \
+        'if [ -f "${HOME}/.config/soveraign/identity.env" ]; then set -a; . "${HOME}/.config/soveraign/identity.env"; set +a; fi' \
+        > /etc/profile.d/soveraign.sh; \
+    chmod 0644 /etc/environment /etc/profile.d/soveraign.sh
 
 ENV HOME=/home/${AGENT_USER} \
     USER=${AGENT_USER} \
