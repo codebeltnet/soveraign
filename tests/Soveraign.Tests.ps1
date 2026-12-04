@@ -201,12 +201,14 @@ Describe 'Dockerfile architecture, autonomy, and runtime separation invariants' 
         }
     }
 
-    It 'includes openssh-server, iproute2, and pinned skills CLI while excluding build-time SSH host keys and bubblewrap' {
+    It 'includes openssh-server, iproute2, and pinned skills CLI while excluding build-time SSH host keys, VPN tools, and bubblewrap' {
         $script:Dockerfile | Should -Match '(?m)^\s+openssh-server\s*\\$'
         $script:Dockerfile | Should -Match '(?m)^\s+iproute2\s*\\$'
         $script:Dockerfile | Should -Match 'ARG SKILLS_CLI_VERSION='
         $script:Dockerfile | Should -Match 'rm -f /etc/ssh/ssh_host_\*'
         $script:Dockerfile | Should -Not -Match '(?m)^\s+bubblewrap\s*\\?$'
+        $script:Dockerfile | Should -Not -Match '(?i)tailscale'
+        $script:Dockerfile | Should -Not -Match '(?i)wireguard'
     }
 }
 
@@ -227,6 +229,22 @@ Describe 'Codebelt Agentic skills provisioning contract' {
     }
 }
 
+Describe 'Declarative Git identity and git-visual-commits contract' {
+    BeforeAll {
+        $script:Entrypoint = Get-Content -LiteralPath $script:EntrypointPath -Raw
+    }
+
+    It 'reconciles global Git user.name, user.email, and alias.bot directly in ~/.gitconfig with conflict detection' {
+        $script:Entrypoint | Should -Match 'reconcile_git_identity'
+        $script:Entrypoint | Should -Match 'alias\.bot'
+        $script:Entrypoint | Should -Match 'GIT_AUTHOR_NAME'
+        $script:Entrypoint | Should -Match 'GIT_COMMITTER_EMAIL'
+        $script:Entrypoint | Should -Match 'Conflicting global Git identity'
+        $script:Entrypoint | Should -Match 'Incomplete declarative Git identity'
+        $script:Entrypoint | Should -Not -Match '(?i)aicia'
+    }
+}
+
 Describe 'Declarative Kubernetes manifests and render script contract' {
     BeforeAll {
         $script:K8sDir = Join-Path $script:RepoRoot 'kubernetes'
@@ -234,17 +252,19 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         $script:SoveraignYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'soveraign.yml') -Raw
         $script:LocalStorageYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'local-storage.yml') -Raw
         $script:ConfigMapYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'configmap.yml') -Raw
+        $script:SshServiceYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'ssh-service.yml') -Raw
+        $script:TailscaleServiceYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'ssh-service-tailscale.yml') -Raw
         $script:ComposeSshYml = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/compose.ssh.yml') -Raw
     }
 
     It 'uses .yml for newly authored Kubernetes and Compose override YAML files' {
-        foreach ($name in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'README.md', 'render-manifests.ps1', 'render-manifests.sh') {
+        foreach ($name in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'ssh-service.yml', 'ssh-service-tailscale.yml', 'README.md', 'render-manifests.ps1', 'render-manifests.sh') {
             Test-Path -LiteralPath (Join-Path $script:K8sDir $name) -PathType Leaf | Should -BeTrue -Because $name
         }
         @(Get-ChildItem -LiteralPath $script:K8sDir -Filter '*.yaml').Count | Should -Be 0
     }
 
-    It 'enforces single-instance Recreate strategy, ndots 1 DNS, disabled SA token, Retain storage, and loopback Compose SSH override' {
+    It 'enforces single-instance Recreate strategy, ndots 1 DNS, disabled SA token, Retain storage, private SSH Services, and loopback Compose SSH default' {
         $script:SoveraignYml | Should -Match 'replicas:\s*1'
         $script:SoveraignYml | Should -Match 'type:\s*Recreate'
         $script:SoveraignYml | Should -Match 'automountServiceAccountToken:\s*false'
@@ -253,7 +273,10 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         $script:SoveraignYml | Should -Match 'privileged:\s*false'
         $script:SoveraignYml | Should -Not -Match '/var/run/docker\.sock'
         $script:LocalStorageYml | Should -Match 'persistentVolumeReclaimPolicy:\s*Retain'
-        $script:ComposeSshYml | Should -Match '127\.0\.0\.1:\$\{SOVERAIGN_SSH_PORT:-2222\}'
+        $script:SshServiceYml | Should -Match 'kind:\s*Service'
+        $script:TailscaleServiceYml | Should -Match 'loadBalancerClass:\s*tailscale'
+        $script:TailscaleServiceYml | Should -Not -Match 'tailscale\.com/funnel'
+        $script:ComposeSshYml | Should -Match '\$\{SOVERAIGN_SSH_BIND_ADDRESS:-127\.0\.0\.1\}:\$\{SOVERAIGN_SSH_HOST_PORT:-\$\{SOVERAIGN_SSH_PORT:-2222\}\}:\$\{SOVERAIGN_SSH_PORT:-2222\}'
         $script:ComposeSshYml | Should -Match 'SYS_CHROOT'
         $script:ComposeSshYml | Should -Match 'AUDIT_WRITE'
     }
@@ -313,10 +336,73 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         $ls | Should -Match 'path:\s*"/srv/soveraign/colleague-ssh/workspace"'
     }
 
-    It 'rejects invalid parameters, floating tags, private SSH keys, path traversal, and unresolved placeholders' {
+    It 'renders optional generic and Tailscale Kubernetes SSH Services with explicit network-accessible binding' {
+        $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
+
+        $genericOut = Join-Path $TestDrive 'k8s-svc-generic'
+        & $script:RenderPs1 `
+            -OutputDir $genericOut `
+            -Namespace 'soveraign-test' `
+            -InstanceName 'colleague-lb' `
+            -TargetArch 'amd64' `
+            -ImageVersion '0.1.1' `
+            -EnableSsh `
+            -SshPort 2222 `
+            -SshListenAddress '0.0.0.0' `
+            -SshAuthorizedKeys $pubKey `
+            -IncludeSshService `
+            -SshServiceType 'LoadBalancer' `
+            -SshServicePort 22022 `
+            -SshLoadBalancerClass 'metallb.universe.tf/private'
+
+        Test-Path -LiteralPath (Join-Path $genericOut 'ssh-service.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $genericOut 'ssh-service-tailscale.yml') | Should -BeFalse
+        $svc = Get-Content -LiteralPath (Join-Path $genericOut 'ssh-service.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $genericOut 'soveraign.yml') -Raw
+        $cm = Get-Content -LiteralPath (Join-Path $genericOut 'configmap.yml') -Raw
+        $svc | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $svc | Should -Match 'type:\s*LoadBalancer'
+        $svc | Should -Match 'loadBalancerClass:\s*"metallb\.universe\.tf/private"'
+        $svc | Should -Match 'port:\s*22022'
+        $svc | Should -Match 'targetPort:\s*2222'
+        $dep | Should -Match 'containerPort:\s*2222'
+        $cm | Should -Match 'SOVERAIGN_SSH_LISTEN_ADDRESS:\s*"0\.0\.0\.0"'
+
+        $tsOut = Join-Path $TestDrive 'k8s-svc-tailscale'
+        & $script:RenderPs1 `
+            -OutputDir $tsOut `
+            -Namespace 'soveraign-test' `
+            -InstanceName 'colleague-ts' `
+            -TargetArch 'arm64' `
+            -ImageVersion '0.1.1' `
+            -EnableSsh `
+            -SshListenAddress '0.0.0.0' `
+            -SshAuthorizedKeys $pubKey `
+            -IncludeTailscaleSshService `
+            -TailscaleHostname 'colleague-dev' `
+            -TailscaleTags 'tag:soveraign-ssh'
+
+        Test-Path -LiteralPath (Join-Path $tsOut 'ssh-service-tailscale.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $tsOut 'ssh-service.yml') | Should -BeFalse
+        $tsSvc = Get-Content -LiteralPath (Join-Path $tsOut 'ssh-service-tailscale.yml') -Raw
+        $tsSvc | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $tsSvc | Should -Match 'loadBalancerClass:\s*tailscale'
+        $tsSvc | Should -Match 'tailscale\.com/hostname:\s*"colleague-dev"'
+        $tsSvc | Should -Match 'tailscale\.com/tags:\s*"tag:soveraign-ssh"'
+    }
+
+    It 'rejects invalid parameters, partial Git identity, unsafe Service binding, floating tags, private SSH keys, path traversal, and unresolved placeholders' {
         $badOut = Join-Path $TestDrive 'k8s-bad'
         { & $script:RenderPs1 -OutputDir $badOut -Namespace 'UPPER_BAD' } | Should -Throw '*DNS-1123*'
         { & $script:RenderPs1 -OutputDir $badOut -ImageVersion 'latest' } | Should -Throw '*exact semantic version*'
+        { & $script:RenderPs1 -OutputDir $badOut -GitUserName 'Only Name' } | Should -Throw '*Both GitUserName and GitUserEmail*'
+        { & $script:RenderPs1 -OutputDir $badOut -GitUserEmail 'only@example.invalid' } | Should -Throw '*Both GitUserName and GitUserEmail*'
+        { & $script:RenderPs1 -OutputDir $badOut -IncludeSshService -SshListenAddress '0.0.0.0' } | Should -Throw '*requires -EnableSsh*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService } | Should -Throw '*cannot reach loopback*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeTailscaleSshService -SshListenAddress '127.0.0.1' } | Should -Throw '*cannot reach loopback*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService -IncludeTailscaleSshService -SshListenAddress '0.0.0.0' } | Should -Throw '*mutually exclusive*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService -SshListenAddress '0.0.0.0' -SshServiceType 'ClusterIP' -SshLoadBalancerClass 'lb' } | Should -Throw '*SshLoadBalancerClass*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeTailscaleSshService -SshListenAddress '0.0.0.0' -TailscaleTags 'not-a-tag' } | Should -Throw '*Invalid TailscaleTags*'
         { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys '-----BEGIN OPENSSH PRIVATE KEY-----' } | Should -Throw '*private SSH key*'
         { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys 'not-a-valid-key' } | Should -Throw '*Invalid SSH public key*'
         { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -HostDataRoot '/srv/soveraign/a' } | Should -Throw '*requires -NodeName*'
@@ -327,6 +413,17 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         Copy-Item -LiteralPath $script:K8sDir -Destination $tamperedSrc -Recurse
         Add-Content -LiteralPath (Join-Path $tamperedSrc 'configmap.yml') -Value '  EXTRA: {{UNKNOWN_TOKEN}}'
         { & $script:RenderPs1 -SourceDir $tamperedSrc -OutputDir (Join-Path $TestDrive 'k8s-tampered-out') } | Should -Throw '*Unresolved placeholder*UNKNOWN_TOKEN*'
+    }
+
+    It 'documents all five remote connectivity patterns and replacement session boundaries in docs/remote-connectivity.md' {
+        $connDoc = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/remote-connectivity.md') -Raw
+        $connDoc | Should -Match 'kubectl port-forward'
+        $connDoc | Should -Match 'LoadBalancer'
+        $connDoc | Should -Match 'WireGuard'
+        $connDoc | Should -Match 'Tailscale'
+        $connDoc | Should -Match 'Never enable Tailscale Funnel'
+        $connDoc | Should -Match 'Orca'
+        $connDoc | Should -Match 'Existing live SSH sessions do not survive Pod or container replacement'
     }
 }
 

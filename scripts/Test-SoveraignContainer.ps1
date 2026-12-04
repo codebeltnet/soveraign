@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -17,25 +17,34 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $fixtureDir = Join-Path $repoRoot 'tests/fixtures/dotnet-smoke'
 $k8sDir = Join-Path $repoRoot 'kubernetes'
 $composeFile = Join-Path $repoRoot 'docker/compose.yaml'
+$composeSshFile = Join-Path $repoRoot 'examples/compose.ssh.yml'
 $runId = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $homeVol = "soveraign-smoke-home-$runId"
 $workVol = "soveraign-smoke-work-$runId"
 $sshHomeVol = "soveraign-smoke-ssh-home-$runId"
 $sshWorkVol = "soveraign-smoke-ssh-work-$runId"
+$sshNetHomeVol = "soveraign-smoke-sshnet-home-$runId"
+$sshNetWorkVol = "soveraign-smoke-sshnet-work-$runId"
+$sshNetName = "soveraign-smoke-net-$runId"
 $legacyHomeVol = "soveraign-smoke-legacy-home-$runId"
 $upgradeHomeVol = "soveraign-smoke-upg-home-$runId"
 $upgradeWorkVol = "soveraign-smoke-upg-work-$runId"
 $restoreHomeVol = "soveraign-smoke-rst-home-$runId"
 $restoreWorkVol = "soveraign-smoke-rst-work-$runId"
+$gitTestVol = "soveraign-smoke-git-$runId"
 $c1 = "soveraign-smoke-1-$runId"
 $c2 = "soveraign-smoke-2-$runId"
 $cSsh1 = "soveraign-smoke-ssh1-$runId"
 $cSsh2 = "soveraign-smoke-ssh2-$runId"
+$cSshNet1 = "soveraign-smoke-sshnet1-$runId"
+$cSshNet2 = "soveraign-smoke-sshnet2-$runId"
 $cSshLegacy = "soveraign-smoke-sshl-$runId"
 $cSshBad = "soveraign-smoke-sshb-$runId"
 $cUpgrade = "soveraign-smoke-upg-$runId"
 $cRestore = "soveraign-smoke-rst-$runId"
 $cRootMount = "soveraign-smoke-rootmnt-$runId"
+$composeEnvFile = Join-Path ([System.IO.Path]::GetTempPath()) "soveraign-smoke-compose-$runId.env"
+$composeInstance = "soveraign-cmp-$runId"
 
 function Invoke-CheckedDocker {
     param([Parameter(Mandatory)][string[]] $Args)
@@ -202,12 +211,13 @@ echo "SUDO_AUTONOMY_CONFINED=OK"
     $sudoOut = (Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', $sudoScript)) -join "`n"
     Assert-Condition ($sudoOut -match 'SUDO_AUTONOMY_CONFINED=OK') 'Passwordless in-container sudo succeeds without prompts while Docker capability confinement holds (no CAP_SYS_ADMIN)'
 
-    # 7. Runtime agent identity applied without rebuilding image
+    # 7. Runtime agent identity, global Git identity, and git-visual-commits `git bot` alias
     $idCheck = (Invoke-CheckedDocker @(
         'exec', $c1, 'bash', '-lc',
-        'echo "GIT_NAME=$(git config user.name)"; echo "GIT_EMAIL=$(git config user.email)"; grep -E "^SOVERAIGN_AGENT_NAME=" "$HOME/.config/soveraign/identity.env"'
+        'echo "GIT_NAME=$(git config --global --get user.name)"; echo "GIT_EMAIL=$(git config --global --get user.email)"; echo "GIT_BOT=$(git config --global --get alias.bot)"; grep -E "^SOVERAIGN_AGENT_NAME=" "$HOME/.config/soveraign/identity.env"; git config --global alias.st "status -sb"; git config --global pull.rebase true'
     )) -join "`n"
-    Assert-Condition ($idCheck -match 'GIT_NAME=Smoke Agent \(Bot\)' -and $idCheck -match 'GIT_EMAIL=smoke-agent@example\.invalid') 'Runtime Git identity configured via environment variables'
+    Assert-Condition ($idCheck -match 'GIT_NAME=Smoke Agent \(Bot\)' -and $idCheck -match 'GIT_EMAIL=smoke-agent@example\.invalid') 'Declarative global Git user.name and user.email configured via environment variables'
+    Assert-Condition ($idCheck -match 'GIT_BOT=!git -c user\.name="Smoke Agent \(Bot\)" -c user\.email="smoke-agent@example\.invalid"') 'Declarative global git bot alias configured for git-visual-commits compatibility'
     Assert-Condition ($idCheck -match 'SOVERAIGN_AGENT_NAME=smoke-agent') 'Runtime agent identity metadata persisted to ~/.config/soveraign/identity.env'
 
     # 8. Primary stack: .NET 10 LTS + .NET 11 STS + PowerShell 7
@@ -525,7 +535,7 @@ echo "EDGE_CASES_OK"
     $edgeOut = (Invoke-ContainerBash -ContainerName $c1 -Script $edgeCaseScript) -join "`n"
     Assert-Condition ($edgeOut -match 'EDGE_CASES_OK') 'Attribution provisioning preserves explicit user overrides, handles JSONC/invalid JSON safely, avoids Freebuff ~/.CLAUDE.md shadowing, and is idempotent'
 
-    # 10c. Verify Git identity, legitimate co-authorship, DCO sign-offs, and existing repository Git hooks remain unaffected
+    # 10c. Verify ordinary `git commit` AND `git bot commit`, git-visual-commits compatibility, DCO/co-authorship, and repo hooks
     $gitHookScript = @'
 set -euo pipefail
 # Soveraign must never set a mandatory global core.hooksPath
@@ -533,6 +543,11 @@ if git config --global --get core.hooksPath >/dev/null 2>&1; then
     echo "UNEXPECTED_GLOBAL_HOOKS_PATH" >&2
     exit 1
 fi
+
+# Verify git-visual-commits prerequisite lookup (`git config --global --get alias.bot`)
+test "$(git config --global --get user.name)" = "Smoke Agent (Bot)"
+test "$(git config --global --get user.email)" = "smoke-agent@example.invalid"
+test "$(git config --global --get alias.bot)" = '!git -c user.name="Smoke Agent (Bot)" -c user.email="smoke-agent@example.invalid"'
 
 REPO_DIR="/workspace/git-attribution-smoke"
 rm -rf "$REPO_DIR"
@@ -547,6 +562,7 @@ grep -q '^Signed-off-by: ' "$1"
 EOF
 chmod +x .git/hooks/commit-msg
 
+# 1. Ordinary git commit
 echo "hello" > sample.txt
 git add sample.txt
 git commit -s -m "test identity-first attribution" -m "Co-authored-by: Human Collaborator <human@example.invalid>" >/dev/null
@@ -561,11 +577,101 @@ printf '%s\n' "$BODY" | grep -Fq 'Signed-off-by: Smoke Agent (Bot) <smoke-agent@
 printf '%s\n' "$BODY" | grep -Fq 'Co-authored-by: Human Collaborator <human@example.invalid>'
 grep -Fq 'HOOK_EXECUTED' .git/hook-smoke.log
 
+# 2. git bot commit (git-visual-commits workflow)
+SUBJECT='✨ verify declarative git bot commit'
+if [ -f "$HOME/.agents/skills/git-visual-commits/scripts/validate-commit-subject.ps1" ]; then
+    pwsh -NoProfile -File "$HOME/.agents/skills/git-visual-commits/scripts/validate-commit-subject.ps1" -Subject "$SUBJECT" >/dev/null
+fi
+echo "hello-bot" > bot-sample.txt
+git add bot-sample.txt
+git bot commit -s -m "$SUBJECT" -m "Verify git bot alias commits with the declared digital colleague identity." >/dev/null
+
+BOT_AUTHOR="$(git log -1 --format='%an <%ae>')"
+BOT_COMMITTER="$(git log -1 --format='%cn <%ce>')"
+BOT_SUBJECT="$(git log -1 --format='%s')"
+test "$BOT_AUTHOR" = "Smoke Agent (Bot) <smoke-agent@example.invalid>"
+test "$BOT_COMMITTER" = "Smoke Agent (Bot) <smoke-agent@example.invalid>"
+test "$BOT_SUBJECT" = "$SUBJECT"
+
 rm -rf "$REPO_DIR"
 echo "GIT_ATTRIBUTION_AND_HOOKS_OK"
 '@
     $gitHookOut = (Invoke-ContainerBash -ContainerName $c1 -Script $gitHookScript) -join "`n"
-    Assert-Condition ($gitHookOut -match 'GIT_ATTRIBUTION_AND_HOOKS_OK') 'Synth Git author/committer identity, legitimate co-authorship, DCO sign-off, and existing repo Git hooks remain intact with no global core.hooksPath'
+    Assert-Condition ($gitHookOut -match 'GIT_ATTRIBUTION_AND_HOOKS_OK') 'Both ordinary git commit and git bot commit (git-visual-commits) attribute author/committer accurately while preserving DCO sign-off, legitimate co-authorship, and repo hooks'
+
+    # 10d. Verify declarative Git identity reconciliation, legacy v0.1.0 migration, unrelated setting preservation, and conflict detection
+    $null = Invoke-CheckedDocker @('volume', 'create', $gitTestVol)
+
+    # 10d-1. Incomplete pair fails fast
+    $incOut = & docker run --rm -e 'SOVERAIGN_GIT_USER_NAME=Only Name' -e 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false' $ImageTag true 2>&1
+    Assert-Condition ($LASTEXITCODE -ne 0 -and (($incOut -join "`n") -match 'Incomplete declarative Git identity')) 'Incomplete declarative Git identity (name without email) fails fast with clear error'
+
+    # 10d-2. Conflicting GIT_AUTHOR_NAME env var fails fast
+    $envConflictOut = & docker run --rm -e 'SOVERAIGN_GIT_USER_NAME=Synth One (Bot)' -e 'SOVERAIGN_GIT_USER_EMAIL=synth1@example.invalid' -e 'GIT_AUTHOR_NAME=Human Override' -e 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false' $ImageTag true 2>&1
+    Assert-Condition ($LASTEXITCODE -ne 0 -and (($envConflictOut -join "`n") -match 'Conflicting Git identity: GIT_AUTHOR_NAME')) 'Conflicting GIT_AUTHOR_NAME environment override is detected and rejected'
+
+    # 10d-3. Legacy v0.1.0 include.path migrates cleanly while preserving unrelated aliases and custom includes
+    $seedLegacyGit = @'
+set -euo pipefail
+mkdir -p "$HOME/.config/soveraign"
+git config --file "$HOME/.config/soveraign/gitconfig" user.name "Legacy Synth (Bot)"
+git config --file "$HOME/.config/soveraign/gitconfig" user.email "legacy@example.invalid"
+git config --file "$HOME/.gitconfig.custom" alias.co checkout
+git config --file "$HOME/.gitconfig" --add include.path "$HOME/.config/soveraign/gitconfig"
+git config --file "$HOME/.gitconfig" --add include.path "$HOME/.gitconfig.custom"
+git config --file "$HOME/.gitconfig" alias.lg "log --oneline"
+git config --file "$HOME/.gitconfig" core.editor nvim
+'@ -replace "`r", ''
+    $null = Invoke-CheckedDocker @('run', '--rm', '-v', "${gitTestVol}:/home/agent", '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', $seedLegacyGit)
+
+    $migScript = @'
+set -euo pipefail
+test "$(git config --global --get user.name)" = "Updated Synth (Bot)"
+test "$(git config --global --get user.email)" = "updated@example.invalid"
+test "$(git config --global --get alias.bot)" = '!git -c user.name="Updated Synth (Bot)" -c user.email="updated@example.invalid"'
+test "$(git config --global --get alias.lg)" = "log --oneline"
+test "$(git config --global --get core.editor)" = "nvim"
+test "$(git config --get alias.co)" = "checkout"
+test ! -e "$HOME/.config/soveraign/gitconfig"
+echo MIG_OK
+'@ -replace "`r", ''
+    $migCheck = (Invoke-CheckedDocker @(
+        'run', '--rm',
+        '-v', "${gitTestVol}:/home/agent",
+        '-e', 'SOVERAIGN_GIT_USER_NAME=Updated Synth (Bot)',
+        '-e', 'SOVERAIGN_GIT_USER_EMAIL=updated@example.invalid',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        $ImageTag, 'bash', '-lc', $migScript
+    )) -join "`n"
+    Assert-Condition ($migCheck -match 'MIG_OK') 'Legacy v0.1.0 include.path migrates cleanly to ~/.gitconfig + alias.bot while preserving unrelated aliases, settings, and custom includes'
+
+    # 10d-4. Intentional declarative identity update reconciles idempotently
+    $reconcileScript = @'
+set -euo pipefail
+test "$(git config --global --get user.name)" = "Renamed Synth (Bot)"
+test "$(git config --global --get alias.bot)" = '!git -c user.name="Renamed Synth (Bot)" -c user.email="renamed@example.invalid"'
+test "$(git config --global --get alias.lg)" = "log --oneline"
+echo RECONCILE_OK
+'@ -replace "`r", ''
+    $reconcileCheck = (Invoke-CheckedDocker @(
+        'run', '--rm',
+        '-v', "${gitTestVol}:/home/agent",
+        '-e', 'SOVERAIGN_GIT_USER_NAME=Renamed Synth (Bot)',
+        '-e', 'SOVERAIGN_GIT_USER_EMAIL=renamed@example.invalid',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        $ImageTag, 'bash', '-lc', $reconcileScript
+    )) -join "`n"
+    Assert-Condition ($reconcileCheck -match 'RECONCILE_OK') 'Intentional declarative Git identity updates reconcile cleanly without disturbing unrelated Git configuration'
+
+    # 10d-5. Unmanaged conflicting ~/.gitconfig entry fails fast instead of silently misattributing commits
+    $null = Invoke-CheckedDocker @('run', '--rm', '-v', "${gitTestVol}:/home/agent", '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'git', 'config', '--global', 'user.name', 'Human Operator')
+    $cfgConflictOut = & docker run --rm -v "${gitTestVol}:/home/agent" -e 'SOVERAIGN_GIT_USER_NAME=Renamed Synth (Bot)' -e 'SOVERAIGN_GIT_USER_EMAIL=renamed@example.invalid' -e 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false' $ImageTag true 2>&1
+    Assert-Condition ($LASTEXITCODE -ne 0 -and (($cfgConflictOut -join "`n") -match 'Conflicting global Git identity')) 'Unmanaged conflicting ~/.gitconfig user.name is detected and reported instead of silently misattributing commits'
+
+    # 10d-6. Conflicting custom include.path overriding user.name fails fast
+    $null = Invoke-CheckedDocker @('run', '--rm', '-v', "${gitTestVol}:/home/agent", '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', 'git config --global user.name "Renamed Synth (Bot)" && git config --file "$HOME/.gitconfig.custom" user.name "Shadowed Human"')
+    $incConflictOut = & docker run --rm -v "${gitTestVol}:/home/agent" -e 'SOVERAIGN_GIT_USER_NAME=Renamed Synth (Bot)' -e 'SOVERAIGN_GIT_USER_EMAIL=renamed@example.invalid' -e 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false' $ImageTag true 2>&1
+    Assert-Condition ($LASTEXITCODE -ne 0 -and (($incConflictOut -join "`n") -match 'Conflicting effective Git identity')) 'Conflicting custom include.path identity override is detected and reported'
 
     # 11. tmux session persistence across client disconnection
     $null = Invoke-CheckedDocker @('exec', $c1, 'tmux', 'new-session', '-d', '-s', 'soveraign-test', 'sleep 300')
@@ -621,6 +727,18 @@ grep -F "# user-custom-marker" "$HOME/.bashrc"
 cat /workspace/work-marker.txt
 test ! -e /etc/soveraign-sudo-smoke
 test -f "$HOME/.agents/skills/operator-custom-skill/SKILL.md"
+test "$(git config --global --get user.name)" = "Smoke Agent (Bot)"
+test "$(git config --global --get user.email)" = "smoke-agent@example.invalid"
+test "$(git config --global --get alias.bot)" = '!git -c user.name="Smoke Agent (Bot)" -c user.email="smoke-agent@example.invalid"'
+test "$(git config --global --get alias.st)" = "status -sb"
+test "$(git config --global --get pull.rebase)" = "true"
+POST_REPO="$(mktemp -d)"
+git -C "$POST_REPO" init >/dev/null
+echo post > "$POST_REPO/post.txt"
+git -C "$POST_REPO" add post.txt
+git -C "$POST_REPO" bot commit -m "✨ post replacement bot commit" >/dev/null
+test "$(git -C "$POST_REPO" log -1 --format='%an <%ae>|%cn <%ce>')" = "Smoke Agent (Bot) <smoke-agent@example.invalid>|Smoke Agent (Bot) <smoke-agent@example.invalid>"
+rm -rf "$POST_REPO"
 soveraign-sync-skills verify
 echo "SYSTEM_LAYER_RESET=OK"
 '@ -replace "`r", ''
@@ -631,7 +749,7 @@ echo "SYSTEM_LAYER_RESET=OK"
         $persistOut -match 'persisted-work-state' -and
         $persistOut -match 'SYSTEM_LAYER_RESET=OK' -and
         $persistOut -match 'Verified \d+ Codebelt-managed skill'
-    ) 'Persistent home, user customizations, custom skills, Codebelt skills (zero startup GitHub contact), and workspace survive container replacement while system layer resets cleanly'
+    ) 'Persistent home, user customizations, Git identity + git bot alias + unrelated Git config, custom skills, Codebelt skills (zero startup GitHub contact), and workspace survive container replacement while system layer resets cleanly'
 
     foreach ($entry in $installedRuntimes) {
         Test-RuntimeExecutable -ContainerName $c2 -Runtime $entry.Runtime -Bin $entry.Bin -Phase 'post-replacement'
@@ -780,10 +898,53 @@ test "$(yq eval '.data.SOVERAIGN_AGENT_DISPLAY_NAME' /tmp/k8s-out-ssh/configmap.
 grep -Eq '^\s*-\s*SYS_CHROOT\b' /tmp/k8s-out-ssh/soveraign.yml
 grep -Eq '^\s*-\s*AUDIT_WRITE\b' /tmp/k8s-out-ssh/soveraign.yml
 
-# Reject private key input and floating tag
+# Render optional generic Kubernetes Service and Tailscale Kubernetes Service
+/tmp/k8s-work/render-manifests.sh \
+    --source-dir /tmp/k8s-work \
+    --output-dir /tmp/k8s-out-svc \
+    --namespace soveraign-smoke \
+    --instance-name agent-lb \
+    --target-arch amd64 \
+    --image-version 0.1.1 \
+    --git-user-name 'Agent LB (Bot)' \
+    --git-user-email 'agent-lb@example.invalid' \
+    --enable-ssh \
+    --ssh-port 2222 \
+    --ssh-listen-address 0.0.0.0 \
+    --ssh-authorized-keys-file /tmp/render-test-key.pub \
+    --include-ssh-service \
+    --ssh-service-type LoadBalancer \
+    --ssh-service-port 22022 >/dev/null
+yq eval '.' /tmp/k8s-out-svc/ssh-service.yml >/dev/null
+test "$(yq eval '.spec.type' /tmp/k8s-out-svc/ssh-service.yml)" = 'LoadBalancer'
+test "$(yq eval '.spec.ports[0].port' /tmp/k8s-out-svc/ssh-service.yml)" = '22022'
+test "$(yq eval '.data.SOVERAIGN_SSH_LISTEN_ADDRESS' /tmp/k8s-out-svc/configmap.yml)" = '0.0.0.0'
+
+/tmp/k8s-work/render-manifests.sh \
+    --source-dir /tmp/k8s-work \
+    --output-dir /tmp/k8s-out-ts \
+    --namespace soveraign-smoke \
+    --instance-name agent-ts \
+    --target-arch arm64 \
+    --image-version 0.1.1 \
+    --enable-ssh \
+    --ssh-listen-address 0.0.0.0 \
+    --ssh-authorized-keys-file /tmp/render-test-key.pub \
+    --include-tailscale-ssh-service \
+    --tailscale-hostname agent-ts-dev \
+    --tailscale-tags tag:soveraign-ssh >/dev/null
+yq eval '.' /tmp/k8s-out-ts/ssh-service-tailscale.yml >/dev/null
+test "$(yq eval '.spec.loadBalancerClass' /tmp/k8s-out-ts/ssh-service-tailscale.yml)" = 'tailscale'
+test "$(yq eval '.metadata.annotations."tailscale.com/hostname"' /tmp/k8s-out-ts/ssh-service-tailscale.yml)" = 'agent-ts-dev'
+test "$(yq eval '.metadata.annotations."tailscale.com/tags"' /tmp/k8s-out-ts/ssh-service-tailscale.yml)" = 'tag:soveraign-ssh'
+
+# Reject private key input, floating tag, loopback Service, partial Git identity, and conflicting Service flags
 ! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad1 --ssh-authorized-keys-file /tmp/render-test-key >/dev/null 2>&1
 ! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad2 --image-version latest >/dev/null 2>&1
-rm -rf /tmp/k8s-work /tmp/k8s-out-default /tmp/k8s-out-ssh /tmp/k8s-bad1 /tmp/k8s-bad2 /tmp/render-test-key /tmp/render-test-key.pub
+! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad3 --enable-ssh --include-ssh-service >/dev/null 2>&1
+! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad4 --git-user-name 'Only Name' >/dev/null 2>&1
+! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad5 --enable-ssh --ssh-listen-address 0.0.0.0 --include-ssh-service --include-tailscale-ssh-service >/dev/null 2>&1
+rm -rf /tmp/k8s-work /tmp/k8s-out-default /tmp/k8s-out-ssh /tmp/k8s-out-svc /tmp/k8s-out-ts /tmp/k8s-bad1 /tmp/k8s-bad2 /tmp/k8s-bad3 /tmp/k8s-bad4 /tmp/k8s-bad5 /tmp/render-test-key /tmp/render-test-key.pub
 echo "RENDER_SH_OK"
 '@
     $renderShOut = (Invoke-ContainerBash -ContainerName $c2 -Script $renderShScript) -join "`n"
@@ -943,6 +1104,91 @@ echo "SSH_REPLACEMENT_OK"
     $badSshOut = & docker run --name $cSshBad -e SOVERAIGN_SSH_ENABLED=true -e SOVERAIGN_SSH_PORT=99999 -e SOVERAIGN_CODEBELT_SKILLS_ENABLED=false $ImageTag 2>&1
     Assert-Condition ($LASTEXITCODE -ne 0 -and (($badSshOut -join "`n") -match 'Invalid SOVERAIGN_SSH_PORT')) 'SSH startup configuration failures propagate transparently with non-zero exit code'
 
+    # 14e-2. Explicit network-accessible SSH listener (0.0.0.0 on custom port 2224) over private network + post-replacement reconnection
+    $null = Invoke-CheckedDocker @('network', 'create', $sshNetName)
+    $null = Invoke-CheckedDocker @('volume', 'create', $sshNetHomeVol)
+    $null = Invoke-CheckedDocker @('volume', 'create', $sshNetWorkVol)
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cSshNet1,
+        '--network', $sshNetName,
+        '--network-alias', 'soveraign-ssh-svc',
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_AGENT_NAME=ssh-net-agent',
+        '-e', 'SOVERAIGN_INSTANCE_NAME=ssh-net-01',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_SSH_PORT=2224',
+        '-e', 'SOVERAIGN_SSH_LISTEN_ADDRESS=0.0.0.0',
+        '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${sshNetHomeVol}:/home/agent",
+        '-v', "${sshNetWorkVol}:/workspace",
+        $ImageTag
+    )
+    $sshNetReady = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        $listen = & docker exec $cSshNet1 bash -lc 'ss -ltn | grep -q "0\.0\.0\.0:2224" && echo LISTENING' 2>$null
+        if (($listen -join "`n") -match 'LISTENING') { $sshNetReady = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    Assert-Condition $sshNetReady 'SSH-enabled container binds explicitly to network-accessible 0.0.0.0:2224 when configured for private Services'
+
+    $sshNetClientScript = @"
+set -euo pipefail
+TMP_SSH="`$(mktemp -d)"
+trap 'rm -rf "`$TMP_SSH"' EXIT
+printf '%s' '$priv1B64' | base64 -d > "`$TMP_SSH/id1"
+chmod 0600 "`$TMP_SSH/id1"
+ssh-keyscan -p 2224 -t ed25519 soveraign-ssh-svc > "`$TMP_SSH/known_hosts" 2>/dev/null
+cp "`$TMP_SSH/known_hosts" /tmp/net-kh
+OUT="`$(ssh -i "`$TMP_SSH/id1" -p 2224 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@soveraign-ssh-svc 'echo "NET_SSH=`$(whoami)|`$SOVERAIGN_AGENT_NAME"')"
+test "`$OUT" = "NET_SSH=agent|ssh-net-agent"
+PTY_OUT="`$(script -q -e -c "ssh -tt -i `$TMP_SSH/id1 -p 2224 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=`$TMP_SSH/known_hosts agent@soveraign-ssh-svc 'test -t 0 && echo NET_PTY_OK'" /dev/null)"
+echo "`$PTY_OUT" | grep -Fq 'NET_PTY_OK'
+echo "net-sftp-ok" > "`$TMP_SSH/up.txt"
+printf 'put %s/up.txt /workspace/net-sftp.txt\nget /workspace/net-sftp.txt %s/down.txt\n' "`$TMP_SSH" "`$TMP_SSH" | sftp -b - -i "`$TMP_SSH/id1" -P 2224 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@soveraign-ssh-svc >/dev/null
+test "`$(cat "`$TMP_SSH/down.txt")" = "net-sftp-ok"
+echo "KH_B64=`$(base64 -w0 "`$TMP_SSH/known_hosts")"
+echo "NET_SSH_E2E_OK"
+"@ -replace "`r", ''
+    $netClientOut = (Invoke-CheckedDocker @('run', '--rm', '--network', $sshNetName, '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', $sshNetClientScript)) -join "`n"
+    Assert-Condition ($netClientOut -match 'NET_SSH_E2E_OK') 'Authenticated non-interactive, PTY, and SFTP SSH connectivity succeeds over private network endpoint soveraign-ssh-svc:2224'
+    $netKhB64 = ([regex]::Match($netClientOut, '(?m)^KH_B64=(.+)$')).Groups[1].Value.Trim()
+
+    # Replace container behind same service alias and verify new connection succeeds with identical host key
+    $null = Invoke-CheckedDocker @('rm', '-f', $cSshNet1)
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cSshNet2,
+        '--network', $sshNetName,
+        '--network-alias', 'soveraign-ssh-svc',
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_AGENT_NAME=ssh-net-agent',
+        '-e', 'SOVERAIGN_INSTANCE_NAME=ssh-net-01',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_SSH_PORT=2224',
+        '-e', 'SOVERAIGN_SSH_LISTEN_ADDRESS=0.0.0.0',
+        '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${sshNetHomeVol}:/home/agent",
+        '-v', "${sshNetWorkVol}:/workspace",
+        $ImageTag
+    )
+    Start-Sleep -Seconds 3
+    $sshNetReconnectScript = @"
+set -euo pipefail
+TMP_SSH="`$(mktemp -d)"
+trap 'rm -rf "`$TMP_SSH"' EXIT
+printf '%s' '$priv1B64' | base64 -d > "`$TMP_SSH/id1"
+printf '%s' '$netKhB64' | base64 -d > "`$TMP_SSH/known_hosts"
+chmod 0600 "`$TMP_SSH/id1"
+ssh -i "`$TMP_SSH/id1" -p 2224 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@soveraign-ssh-svc 'test -f /workspace/net-sftp.txt && echo NET_SSH_REPLACED_OK'
+"@ -replace "`r", ''
+    $netReOut = (Invoke-CheckedDocker @('run', '--rm', '--network', $sshNetName, '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', $sshNetReconnectScript)) -join "`n"
+    Assert-Condition ($netReOut -match 'NET_SSH_REPLACED_OK') 'New SSH connection succeeds through the same private service endpoint after container replacement with identical host key'
+
     # 14f. Simulated v0.1.0 -> v0.1.1 upgrade + file-first backup and isolated restore + root-owned PVC mountpoint init
     $null = Invoke-CheckedDocker @('volume', 'create', $upgradeHomeVol)
     $null = Invoke-CheckedDocker @('volume', 'create', $upgradeWorkVol)
@@ -1026,6 +1272,55 @@ echo RESTORED_OK
     )) -join "`n"
     Assert-Condition ($rootMntOut -match 'ROOT_PVC_INIT_OK') 'Entrypoint initializes root-owned empty persistent mounts to 1000:1000 without privileged init containers'
 
+    # 14g. Docker Compose deployment parity (named volumes, configurable SSH host port & loopback bind, Git identity + bot alias, replacement persistence)
+    $composePort = Get-Random -Minimum 24000 -Maximum 39000
+    @(
+        "SOVERAIGN_IMAGE=$ImageTag"
+        "SOVERAIGN_INSTANCE_NAME=$composeInstance"
+        "SOVERAIGN_AGENT_NAME=compose-agent"
+        "SOVERAIGN_AGENT_DISPLAY_NAME=Compose Parity Agent"
+        "SOVERAIGN_GIT_USER_NAME=Compose Agent (Bot)"
+        "SOVERAIGN_GIT_USER_EMAIL=compose-agent@example.invalid"
+        "SOVERAIGN_SSH_PORT=2222"
+        "SOVERAIGN_SSH_HOST_PORT=$composePort"
+        "SOVERAIGN_SSH_BIND_ADDRESS=127.0.0.1"
+        "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1"
+        "SOVERAIGN_CODEBELT_SKILLS_ENABLED=false"
+    ) -join "`n" | Set-Content -LiteralPath $composeEnvFile -Encoding utf8NoBOM
+
+    $null = Invoke-CheckedDocker @('compose', '-f', $composeFile, '-f', $composeSshFile, '--env-file', $composeEnvFile, 'up', '-d')
+    $cmpReady = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        $probe = & docker exec $composeInstance bash -lc 'ss -ltn | grep -q ":2222" && echo READY' 2>$null
+        if (($probe -join "`n") -match 'READY') { $cmpReady = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    Assert-Condition $cmpReady "Docker Compose deployment with compose.ssh.yml started cleanly on 127.0.0.1:$composePort"
+
+    $cmpPortBinding = (Invoke-CheckedDocker @('port', $composeInstance, '2222/tcp')) -join "`n"
+    Assert-Condition ($cmpPortBinding -match "127\.0\.0\.1:$composePort") "Docker Compose binds SSH strictly to configured loopback 127.0.0.1:$composePort ($cmpPortBinding)"
+
+    $cmpVols = (Invoke-CheckedDocker @('volume', 'ls', '--format', '{{.Name}}')) -join "`n"
+    Assert-Condition ($cmpVols -match "(?m)^${composeInstance}_soveraign_home$" -and $cmpVols -match "(?m)^${composeInstance}_soveraign_workspace$") 'Docker Compose created instance-scoped named volumes for Linux-native filesystem semantics'
+
+    $cmpFp1 = ((Invoke-CheckedDocker @('exec', $composeInstance, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    $cmpCheck1 = (Invoke-CheckedDocker @('exec', $composeInstance, 'bash', '-lc', 'set -euo pipefail; echo "compose-marker" > /workspace/compose-marker.txt; git init /tmp/cmp-repo >/dev/null; echo x > /tmp/cmp-repo/a.txt; git -C /tmp/cmp-repo add a.txt; git -C /tmp/cmp-repo bot commit -m "✨ compose bot commit" >/dev/null; test "$(git -C /tmp/cmp-repo log -1 --format="%an <%ae>")" = "Compose Agent (Bot) <compose-agent@example.invalid>"; rm -rf /tmp/cmp-repo; echo CMP_OK')) -join "`n"
+    Assert-Condition ($cmpCheck1 -match 'CMP_OK') 'Docker Compose deployment supports declarative Git identity and git bot commit out of the box'
+
+    # Force-recreate container via Compose and verify persistent SSH host key, Git config, and workspace survive
+    $null = Invoke-CheckedDocker @('compose', '-f', $composeFile, '-f', $composeSshFile, '--env-file', $composeEnvFile, 'up', '-d', '--force-recreate')
+    Start-Sleep -Seconds 3
+    $cmpFp2 = ((Invoke-CheckedDocker @('exec', $composeInstance, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    Assert-Condition ($cmpFp1 -ceq $cmpFp2) "Docker Compose SSH host key persists identically across --force-recreate replacement ($cmpFp2)"
+    $cmpCheck2Script = @'
+set -euo pipefail
+test "$(cat /workspace/compose-marker.txt)" = "compose-marker"
+test "$(git config --global --get alias.bot)" = '!git -c user.name="Compose Agent (Bot)" -c user.email="compose-agent@example.invalid"'
+echo CMP_PERSIST_OK
+'@ -replace "`r", ''
+    $cmpCheck2 = (Invoke-CheckedDocker @('exec', $composeInstance, 'bash', '-lc', $cmpCheck2Script)) -join "`n"
+    Assert-Condition ($cmpCheck2 -match 'CMP_PERSIST_OK') 'Docker Compose preserves persistent workspace, Git identity, and git bot alias across container replacement'
+
     # 15. Optional external Docker engine check (when explicitly authorized)
     if ($ExternalDockerHost) {
         $extDockerOut = (Invoke-CheckedDocker @(
@@ -1037,6 +1332,11 @@ echo RESTORED_OK
     Write-Host '=== All Soveraign container smoke tests PASSED ==='
 }
 finally {
-    & docker rm -f $c1 $c2 $cSsh1 $cSsh2 $cSshLegacy $cSshBad $cUpgrade $cRestore $cRootMount 2>$null | Out-Null
-    & docker volume rm -f $homeVol $workVol $sshHomeVol $sshWorkVol $legacyHomeVol $upgradeHomeVol $upgradeWorkVol $restoreHomeVol $restoreWorkVol 2>$null | Out-Null
+    if (Test-Path -LiteralPath $composeEnvFile) {
+        & docker compose -f $composeFile -f $composeSshFile --env-file $composeEnvFile down --volumes 2>$null | Out-Null
+        Remove-Item -LiteralPath $composeEnvFile -Force -ErrorAction SilentlyContinue
+    }
+    & docker rm -f $c1 $c2 $cSsh1 $cSsh2 $cSshNet1 $cSshNet2 $cSshLegacy $cSshBad $cUpgrade $cRestore $cRootMount 2>$null | Out-Null
+    & docker network rm $sshNetName 2>$null | Out-Null
+    & docker volume rm -f $homeVol $workVol $sshHomeVol $sshWorkVol $sshNetHomeVol $sshNetWorkVol $legacyHomeVol $upgradeHomeVol $upgradeWorkVol $restoreHomeVol $restoreWorkVol $gitTestVol 2>$null | Out-Null
 }
