@@ -1,0 +1,111 @@
+# Optional statically provisioned local PersistentVolumes and PersistentVolumeClaims
+# for a single Soveraign instance pinned to one Linux node.
+#
+# Skip this file if you bind to pre-existing PersistentVolumeClaims or a dynamic
+# StorageClass.
+#
+# Prerequisites on the target Kubernetes node before applying:
+#   sudo install -d -o 1000 -g 1000 <host-data-root>/home <host-data-root>/workspace
+#
+# Notes:
+# - Directory-backed local PersistentVolume capacity is a Kubernetes scheduling and
+#   binding declaration, NOT an enforced filesystem quota.
+# - persistentVolumeReclaimPolicy: Retain preserves persistent agent identity,
+#   authentication state, installed runtimes, skills, and repositories if a PVC is
+#   deleted.
+# - claimRef binds each PersistentVolume exclusively to this instance's PVC.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{SOVERAIGN_HOME_PV}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: home-storage
+spec:
+  capacity:
+    storage: {{SOVERAIGN_HOME_STORAGE_SIZE}}
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: {{SOVERAIGN_STORAGE_CLASS_QUOTED}}
+  claimRef:
+    namespace: {{SOVERAIGN_NAMESPACE}}
+    name: {{SOVERAIGN_HOME_PVC}}
+  local:
+    path: {{SOVERAIGN_HOST_HOME_PATH_QUOTED}}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - {{SOVERAIGN_NODE_NAME_QUOTED}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{SOVERAIGN_HOME_PVC}}
+  namespace: {{SOVERAIGN_NAMESPACE}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: home-storage
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: {{SOVERAIGN_STORAGE_CLASS_QUOTED}}
+  volumeName: {{SOVERAIGN_HOME_PV}}
+  resources:
+    requests:
+      storage: {{SOVERAIGN_HOME_STORAGE_SIZE}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{SOVERAIGN_WORKSPACE_PV}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: workspace-storage
+spec:
+  capacity:
+    storage: {{SOVERAIGN_WORKSPACE_STORAGE_SIZE}}
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: {{SOVERAIGN_STORAGE_CLASS_QUOTED}}
+  claimRef:
+    namespace: {{SOVERAIGN_NAMESPACE}}
+    name: {{SOVERAIGN_WORKSPACE_PVC}}
+  local:
+    path: {{SOVERAIGN_HOST_WORKSPACE_PATH_QUOTED}}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - {{SOVERAIGN_NODE_NAME_QUOTED}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{SOVERAIGN_WORKSPACE_PVC}}
+  namespace: {{SOVERAIGN_NAMESPACE}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: workspace-storage
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: {{SOVERAIGN_STORAGE_CLASS_QUOTED}}
+  volumeName: {{SOVERAIGN_WORKSPACE_PV}}
+  resources:
+    requests:
+      storage: {{SOVERAIGN_WORKSPACE_STORAGE_SIZE}}
