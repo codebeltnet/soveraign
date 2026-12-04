@@ -12,6 +12,7 @@ SKEL_DIR="/etc/soveraign/skel"
 WORKSPACE_DIR="${SOVERAIGN_WORKSPACE_DIR:-/workspace}"
 CONFIG_DIR="${HOME}/.config/soveraign"
 MANAGED_GITCONFIG="${CONFIG_DIR}/gitconfig"
+GIT_IDENTITY_STATE="${CONFIG_DIR}/git-identity.env"
 AUTH_KEYS_START="# soveraign:authorized-keys:start"
 AUTH_KEYS_END="# soveraign:authorized-keys:end"
 
@@ -94,6 +95,170 @@ seed_defaults() {
     seed_skeleton_file ".config/powershell/Microsoft.PowerShell_profile.ps1"
 }
 
+escape_sh_double_quoted() {
+    local val="$1"
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    val="${val//\$/\\\$}"
+    val="${val//\`/\\\`}"
+    printf '%s' "${val}"
+}
+
+escape_ere() {
+    printf '%s' "$1" | sed -e 's/[.[\*^$()+?{|\\]/\\&/g'
+}
+
+has_control_chars() {
+    local val="${1:-}"
+    printf '%s' "${val}" | LC_ALL=C grep -q '[[:cntrl:]]'
+}
+
+reconcile_git_identity() {
+    local git_name="${SOVERAIGN_GIT_USER_NAME:-}"
+    local git_email="${SOVERAIGN_GIT_USER_EMAIL:-}"
+    local global_gitconfig="${HOME}/.gitconfig"
+
+    if [[ -z "${git_name}" && -z "${git_email}" ]]; then
+        return 0
+    fi
+
+    if [[ -z "${git_name// /}" || -z "${git_email// /}" ]]; then
+        echo "ERROR: Incomplete declarative Git identity. Set BOTH SOVERAIGN_GIT_USER_NAME and SOVERAIGN_GIT_USER_EMAIL together for the digital colleague (never the human operator) so global Git identity and the 'git bot' alias stay consistent." >&2
+        exit 1
+    fi
+
+    if has_control_chars "${git_name}" || has_control_chars "${git_email}"; then
+        echo "ERROR: Invalid SOVERAIGN_GIT_USER_NAME or SOVERAIGN_GIT_USER_EMAIL. Control characters and newlines are not permitted." >&2
+        exit 1
+    fi
+
+    # Detect conflicting Git identity environment overrides that would silently misattribute commits.
+    if [[ -n "${GIT_AUTHOR_NAME:-}" && "${GIT_AUTHOR_NAME}" != "${git_name}" ]]; then
+        echo "ERROR: Conflicting Git identity: GIT_AUTHOR_NAME='${GIT_AUTHOR_NAME}' conflicts with SOVERAIGN_GIT_USER_NAME='${git_name}'." >&2
+        exit 1
+    fi
+    if [[ -n "${GIT_COMMITTER_NAME:-}" && "${GIT_COMMITTER_NAME}" != "${git_name}" ]]; then
+        echo "ERROR: Conflicting Git identity: GIT_COMMITTER_NAME='${GIT_COMMITTER_NAME}' conflicts with SOVERAIGN_GIT_USER_NAME='${git_name}'." >&2
+        exit 1
+    fi
+    if [[ -n "${GIT_AUTHOR_EMAIL:-}" && "${GIT_AUTHOR_EMAIL}" != "${git_email}" ]]; then
+        echo "ERROR: Conflicting Git identity: GIT_AUTHOR_EMAIL='${GIT_AUTHOR_EMAIL}' conflicts with SOVERAIGN_GIT_USER_EMAIL='${git_email}'." >&2
+        exit 1
+    fi
+    if [[ -n "${GIT_COMMITTER_EMAIL:-}" && "${GIT_COMMITTER_EMAIL}" != "${git_email}" ]]; then
+        echo "ERROR: Conflicting Git identity: GIT_COMMITTER_EMAIL='${GIT_COMMITTER_EMAIL}' conflicts with SOVERAIGN_GIT_USER_EMAIL='${git_email}'." >&2
+        exit 1
+    fi
+
+    local expected_bot_alias
+    expected_bot_alias="!git -c user.name=\"$(escape_sh_double_quoted "${git_name}")\" -c user.email=\"$(escape_sh_double_quoted "${git_email}")\""
+
+    # Load last Soveraign-managed Git identity values so intentional declarative updates reconcile
+    # cleanly while unmanaged operator/pre-existing conflicts are detected and reported.
+    local prev_name="" prev_email="" prev_bot_alias=""
+    if [[ -f "${GIT_IDENTITY_STATE}" ]]; then
+        local SOVERAIGN_MANAGED_GIT_USER_NAME=""
+        local SOVERAIGN_MANAGED_GIT_USER_EMAIL=""
+        local SOVERAIGN_MANAGED_GIT_BOT_ALIAS=""
+        # shellcheck disable=SC1090
+        source "${GIT_IDENTITY_STATE}"
+        prev_name="${SOVERAIGN_MANAGED_GIT_USER_NAME:-}"
+        prev_email="${SOVERAIGN_MANAGED_GIT_USER_EMAIL:-}"
+        prev_bot_alias="${SOVERAIGN_MANAGED_GIT_BOT_ALIAS:-}"
+    elif [[ -f "${MANAGED_GITCONFIG}" ]]; then
+        prev_name="$(git config --file "${MANAGED_GITCONFIG}" --no-includes --get user.name 2>/dev/null || true)"
+        prev_email="$(git config --file "${MANAGED_GITCONFIG}" --no-includes --get user.email 2>/dev/null || true)"
+        if [[ -n "${prev_name}" && -n "${prev_email}" ]]; then
+            prev_bot_alias="!git -c user.name=\"$(escape_sh_double_quoted "${prev_name}")\" -c user.email=\"$(escape_sh_double_quoted "${prev_email}")\""
+        fi
+    fi
+
+    local key desired prev current
+    local -a existing_values=()
+    local -A desired_map=(
+        [user.name]="${git_name}"
+        [user.email]="${git_email}"
+        [alias.bot]="${expected_bot_alias}"
+    )
+    local -A prev_map=(
+        [user.name]="${prev_name}"
+        [user.email]="${prev_email}"
+        [alias.bot]="${prev_bot_alias}"
+    )
+
+    if [[ -f "${global_gitconfig}" ]]; then
+        for key in user.name user.email alias.bot; do
+            desired="${desired_map[${key}]}"
+            prev="${prev_map[${key}]}"
+            mapfile -t existing_values < <(git config --file "${global_gitconfig}" --no-includes --get-all "${key}" 2>/dev/null || true)
+            if (( ${#existing_values[@]} > 1 )); then
+                echo "ERROR: Conflicting duplicate global Git config entries for '${key}' in '${global_gitconfig}'. Resolve the duplicates so commits are not misattributed." >&2
+                exit 1
+            fi
+            if (( ${#existing_values[@]} == 1 )); then
+                current="${existing_values[0]}"
+                if [[ "${current}" != "${desired}" ]]; then
+                    if [[ -z "${prev}" || "${current}" != "${prev}" ]]; then
+                        echo "ERROR: Conflicting global Git identity in '${global_gitconfig}' for '${key}': found '${current}', but declarative configuration specifies '${desired}'. Update SOVERAIGN_GIT_USER_NAME/SOVERAIGN_GIT_USER_EMAIL or remove the conflicting entry in '${global_gitconfig}'." >&2
+                        exit 1
+                    fi
+                fi
+            fi
+        done
+
+        # Remove legacy v0.1.0 include.path pointing only to Soveraign's old managed include file
+        # so it cannot shadow ~/.gitconfig, while preserving any operator-added include.path entries.
+        local managed_regex
+        managed_regex="^$(escape_ere "${MANAGED_GITCONFIG}")$"
+        if git config --file "${global_gitconfig}" --no-includes --get-all include.path 2>/dev/null | grep -Fxq "${MANAGED_GITCONFIG}"; then
+            git config --file "${global_gitconfig}" --unset-all include.path "${managed_regex}" || true
+        fi
+    fi
+
+    rm -f "${MANAGED_GITCONFIG}"
+
+    # Reconcile directly in ~/.gitconfig so both `git config --get` and `git config --global --get`
+    # (required by git-visual-commits for alias.bot) resolve consistently without modifying unrelated settings.
+    for key in user.name user.email alias.bot; do
+        desired="${desired_map[${key}]}"
+        current="$(git config --file "${global_gitconfig}" --no-includes --get "${key}" 2>/dev/null || true)"
+        if [[ "${current}" != "${desired}" ]]; then
+            git config --file "${global_gitconfig}" "${key}" "${desired}"
+        fi
+    done
+
+    {
+        printf 'SOVERAIGN_MANAGED_GIT_USER_NAME=%q\n' "${git_name}"
+        printf 'SOVERAIGN_MANAGED_GIT_USER_EMAIL=%q\n' "${git_email}"
+        printf 'SOVERAIGN_MANAGED_GIT_BOT_ALIAS=%q\n' "${expected_bot_alias}"
+    } > "${GIT_IDENTITY_STATE}"
+
+    # Verify effective resolution (including custom include.path or /etc/gitconfig) cannot silently
+    # conflict with or override the declared digital colleague identity regardless of include order.
+    local effective global_val eff_entry
+    local -a effective_values=()
+    for key in user.name user.email alias.bot; do
+        desired="${desired_map[${key}]}"
+        global_val="$(git config --global --get "${key}" 2>/dev/null || true)"
+        effective="$(cd /tmp && git config --get "${key}" 2>/dev/null || true)"
+        if [[ "${global_val}" != "${desired}" ]]; then
+            echo "ERROR: Global Git config verification failed for '${key}': expected '${desired}', got '${global_val}'." >&2
+            exit 1
+        fi
+        if [[ "${effective}" != "${desired}" ]]; then
+            echo "ERROR: Conflicting effective Git identity for '${key}': resolved to '${effective}' instead of declared '${desired}'. Check custom include.path entries in '${global_gitconfig}' or /etc/gitconfig." >&2
+            exit 1
+        fi
+        mapfile -t effective_values < <(cd /tmp && git config --get-all "${key}" 2>/dev/null || true)
+        for eff_entry in "${effective_values[@]}"; do
+            if [[ "${eff_entry}" != "${desired}" ]]; then
+                echo "ERROR: Conflicting effective Git identity for '${key}': found '${eff_entry}' alongside declared '${desired}'. Check custom include.path entries in '${global_gitconfig}' or /etc/gitconfig." >&2
+                exit 1
+            fi
+        done
+    done
+}
+
 apply_runtime_identity() {
     # Persist non-secret runtime identity metadata for interactive shells and tools.
     {
@@ -102,6 +267,12 @@ apply_runtime_identity() {
         printf 'SOVERAIGN_INSTANCE_NAME=%q\n' "${SOVERAIGN_INSTANCE_NAME:-$(hostname)}"
         printf 'SOVERAIGN_WORKSPACE_DIR=%q\n' "${WORKSPACE_DIR}"
         printf 'SOVERAIGN_PERSONALITY_DIR=%q\n' "${SOVERAIGN_PERSONALITY_DIR:-/etc/soveraign/identity}"
+        if [[ -n "${SOVERAIGN_GIT_USER_NAME:-}" ]]; then
+            printf 'SOVERAIGN_GIT_USER_NAME=%q\n' "${SOVERAIGN_GIT_USER_NAME}"
+        fi
+        if [[ -n "${SOVERAIGN_GIT_USER_EMAIL:-}" ]]; then
+            printf 'SOVERAIGN_GIT_USER_EMAIL=%q\n' "${SOVERAIGN_GIT_USER_EMAIL}"
+        fi
         printf 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=%q\n' "${SOVERAIGN_CODEBELT_SKILLS_ENABLED:-true}"
         printf 'SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS=%q\n' "${SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS:-86400}"
         if [[ -n "${SOVERAIGN_SKILLS_REPO:-}" ]]; then
@@ -112,24 +283,10 @@ apply_runtime_identity() {
         fi
     } > "${CONFIG_DIR}/identity.env"
 
-    # Configure Git identity declaratively via an included config file so image
-    # rebuilds are never required and supervisor/agent local overrides are preserved.
-    if [[ -n "${SOVERAIGN_GIT_USER_NAME:-}" || -n "${SOVERAIGN_GIT_USER_EMAIL:-}" ]]; then
-        : > "${MANAGED_GITCONFIG}"
-        if [[ -n "${SOVERAIGN_GIT_USER_NAME:-}" ]]; then
-            git config --file "${MANAGED_GITCONFIG}" user.name "${SOVERAIGN_GIT_USER_NAME}"
-        fi
-        if [[ -n "${SOVERAIGN_GIT_USER_EMAIL:-}" ]]; then
-            git config --file "${MANAGED_GITCONFIG}" user.email "${SOVERAIGN_GIT_USER_EMAIL}"
-        fi
-
-        if ! git config --file "${HOME}/.gitconfig" --get-all include.path 2>/dev/null | grep -Fxq "${MANAGED_GITCONFIG}"; then
-            git config --file "${HOME}/.gitconfig" --add include.path "${MANAGED_GITCONFIG}"
-        fi
-    fi
+    reconcile_git_identity
 
     # Set sensible Git defaults only if unset by the user.
-    if ! git config --file "${HOME}/.gitconfig" --get init.defaultBranch >/dev/null 2>&1; then
+    if ! git config --file "${HOME}/.gitconfig" --no-includes --get init.defaultBranch >/dev/null 2>&1; then
         git config --file "${HOME}/.gitconfig" init.defaultBranch main
     fi
 }
@@ -168,6 +325,12 @@ sync_system_environment() {
         write_etc_env_line SOVERAIGN_INSTANCE_NAME "${SOVERAIGN_INSTANCE_NAME:-$(hostname)}"
         write_etc_env_line SOVERAIGN_WORKSPACE_DIR "${WORKSPACE_DIR}"
         write_etc_env_line SOVERAIGN_PERSONALITY_DIR "${SOVERAIGN_PERSONALITY_DIR:-/etc/soveraign/identity}"
+        if [[ -n "${SOVERAIGN_GIT_USER_NAME:-}" ]]; then
+            write_etc_env_line SOVERAIGN_GIT_USER_NAME "${SOVERAIGN_GIT_USER_NAME}"
+        fi
+        if [[ -n "${SOVERAIGN_GIT_USER_EMAIL:-}" ]]; then
+            write_etc_env_line SOVERAIGN_GIT_USER_EMAIL "${SOVERAIGN_GIT_USER_EMAIL}"
+        fi
         write_etc_env_line SOVERAIGN_CODEBELT_SKILLS_ENABLED "${SOVERAIGN_CODEBELT_SKILLS_ENABLED:-true}"
         write_etc_env_line SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS "${SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS:-86400}"
         if [[ -n "${SOVERAIGN_SKILLS_REPO:-}" ]]; then
@@ -322,8 +485,8 @@ configure_sshd() {
         echo "ERROR: Invalid SOVERAIGN_SSH_PORT='${ssh_port}'. Expected integer between 1 and 65535." >&2
         exit 1
     fi
-    if [[ -z "${ssh_listen}" || "${ssh_listen}" =~ [[:space:]] ]]; then
-        echo "ERROR: Invalid SOVERAIGN_SSH_LISTEN_ADDRESS='${ssh_listen}'." >&2
+    if [[ -z "${ssh_listen}" || ! "${ssh_listen}" =~ ^[0-9A-Fa-f:.]+$ ]]; then
+        echo "ERROR: Invalid SOVERAIGN_SSH_LISTEN_ADDRESS='${ssh_listen}'. Expected an IPv4 or IPv6 listen address (for example 127.0.0.1 or 0.0.0.0)." >&2
         exit 1
     fi
     if [[ ! -x /usr/sbin/sshd ]]; then
