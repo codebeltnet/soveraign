@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Pilot consolidation (`v0.1.1`) incorporating empirical findings from the first ARM64 Kubernetes/CRI-O deployment to deliver declarative Kubernetes manifests, optional deterministic native OpenSSH connectivity, default Codebelt Agentic skills provisioning and maintenance, simplified GitHub and Orca onboarding, and verified `v0.1.0` to `v0.1.1` upgradeability.
+
+### Added
+
+- Added declarative Kubernetes deployment manifests (`kubernetes/configmap.yml`, `kubernetes/local-storage.yml`, `kubernetes/soveraign.yml`) with single-instance `strategy.type: Recreate`, `automountServiceAccountToken: false`, Pod-scoped `dnsConfig` (`ndots: "1"`), optional static local PersistentVolumes with `Retain` reclaim policy, and tested PowerShell 7 and Bash rendering/validation scripts (`kubernetes/render-manifests.ps1`, `kubernetes/render-manifests.sh`),
+- Added version-aligned Kubernetes deployment assets (`configmap.yml`, `local-storage.yml`, `soveraign.yml`, `render-manifests.ps1`, `render-manifests.sh`) to the verified GitHub Release asset lifecycle (`scripts/SoveraignRelease.psm1`) with SHA-256 and size verification while preserving backward-compatible recovery for `v0.1.0`,
+- Added `openssh-server`, `iproute2`, and pinned `skills` CLI to `docker/Dockerfile`, plus optional deterministic OpenSSH Server startup in `docker/entrypoint.sh` (disabled by default via `SOVERAIGN_SSH_ENABLED=false`; loopback-only `127.0.0.1:2222`, persistent `0600 root:root` host keys with legacy pilot key preservation, safe managed-block `authorized_keys` merging, public-key-only auth, SFTP and forwarding support, full interactive/non-interactive PAM environment, and foreground `sshd` execution under `tini`),
+- Added optional Docker Compose loopback SSH override (`examples/compose.ssh.yml`) applying `SYS_CHROOT` and `AUDIT_WRITE` only when SSH is enabled,
+- Added default Codebelt Agentic skills provisioning, offline runtime reconciliation, complete tree integrity verification (including hidden dot-prefixed files), deprecated-skill exclusion (`skill-creator-agnostic`), active-runtime-safe 24-hour refresh, failure preservation, and explicit operator opt-out (`SOVERAIGN_CODEBELT_SKILLS_ENABLED=false`) via `docker/scripts/soveraign-sync-skills`,
+- Added the self-contained Kubernetes Operator Guide (`kubernetes/README.md`) covering storage, ConfigMaps, DNS `ndots: 1`, optional SSH and CRI-O capabilities, runtime onboarding, Codebelt skills, GitHub CLI HTTPS authentication, Orca and `/workspace/<organization>/<repository>` workspace conventions, upgrades, backup/recovery, durable `kubectl scale --replicas=0` emergency stops, and pilot troubleshooting.
+
+### Changed
+
+- Updated `docker/entrypoint.sh` to initialize unwritable `/home/agent` and `/workspace` mountpoint roots non-recursively via in-container `sudo` without requiring privileged Kubernetes init containers or `fsGroup` permission mutations,
+- Updated `docker/scripts/soveraign-install-runtime` to reconcile Codebelt Agentic skills across installed runtimes on install and update,
+- Updated `docker/compose.yaml`, `examples/agent.env.example`, `README.md`, `AGENTS.md`, and `docs/` (`compatibility.md`, `operations.md`, `runtimes.md`, `security.md`, `release.md`, `manual-acceptance.md`, `roadmap.md`) for `v0.1.1` capabilities and empirical findings (including the confirmed `bubblewrap` container seccomp finding).
+
 ## [0.1.0] - 2026-12-02
 
 This is a minor release and the first versioned release of Soveraign, establishing the curated Ubuntu 26.04 LTS multi-architecture agent image, post-deployment official runtime provisioning with identity-first attribution, instance-scoped Docker Compose persistence, native AMD64 and ARM64 build-once release automation with Docker Hub distribution, and the foundational documentation and governance.
