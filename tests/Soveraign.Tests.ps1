@@ -147,8 +147,8 @@ Describe 'Release engineering and distribution policy invariants' {
     }
 
     It 'pins the reference Compose deployment and example to an exact Docker Hub release' {
-        Get-Content -LiteralPath $script:ComposePath -Raw | Should -Match 'image: \$\{SOVERAIGN_IMAGE:-docker\.io/codebeltnet/soveraign:0\.1\.0\}'
-        Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/agent.env.example') -Raw | Should -Match '(?m)^SOVERAIGN_IMAGE=docker\.io/codebeltnet/soveraign:0\.1\.0$'
+        Get-Content -LiteralPath $script:ComposePath -Raw | Should -Match 'image: \$\{SOVERAIGN_IMAGE:-docker\.io/codebeltnet/soveraign:0\.1\.1\}'
+        Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/agent.env.example') -Raw | Should -Match '(?m)^SOVERAIGN_IMAGE=docker\.io/codebeltnet/soveraign:0\.1\.1$'
     }
 }
 
@@ -189,12 +189,144 @@ Describe 'Dockerfile architecture, autonomy, and runtime separation invariants' 
         $script:Dockerfile | Should -Not -Match '(?m)^\s+docker-ce\s*\\?$'
     }
 
-    It 'uses Unix LF line endings in entrypoint and runtime installer scripts' {
-        $entrypointBytes = [System.IO.File]::ReadAllBytes($script:EntrypointPath)
-        ($entrypointBytes -contains 13) | Should -BeFalse
+    It 'uses Unix LF line endings in entrypoint, runtime installer, skills sync, and Kubernetes render scripts' {
+        foreach ($relPath in @(
+                'docker/entrypoint.sh',
+                'docker/scripts/soveraign-install-runtime',
+                'docker/scripts/soveraign-sync-skills',
+                'kubernetes/render-manifests.sh'
+            )) {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $script:RepoRoot $relPath))
+            ($bytes -contains 13) | Should -BeFalse -Because $relPath
+        }
+    }
 
-        $installerBytes = [System.IO.File]::ReadAllBytes($script:RuntimeInstallerPath)
-        ($installerBytes -contains 13) | Should -BeFalse
+    It 'includes openssh-server, iproute2, and pinned skills CLI while excluding build-time SSH host keys and bubblewrap' {
+        $script:Dockerfile | Should -Match '(?m)^\s+openssh-server\s*\\$'
+        $script:Dockerfile | Should -Match '(?m)^\s+iproute2\s*\\$'
+        $script:Dockerfile | Should -Match 'ARG SKILLS_CLI_VERSION='
+        $script:Dockerfile | Should -Match 'rm -f /etc/ssh/ssh_host_\*'
+        $script:Dockerfile | Should -Not -Match '(?m)^\s+bubblewrap\s*\\?$'
+    }
+}
+
+Describe 'Codebelt Agentic skills provisioning contract' {
+    BeforeAll {
+        $script:SkillsSyncPath = Join-Path $script:RepoRoot 'docker/scripts/soveraign-sync-skills'
+        $script:SkillsSync = Get-Content -LiteralPath $script:SkillsSyncPath -Raw
+    }
+
+    It 'tracks the authoritative upstream repository, excludes deprecated skills, and preserves opt-out and locking' {
+        $script:SkillsSync | Should -Match 'https://github\.com/codebeltnet/agentic'
+        $script:SkillsSync | Should -Match 'skill-creator-agnostic'
+        $script:SkillsSync | Should -Match 'SOVERAIGN_CODEBELT_SKILLS_ENABLED'
+        $script:SkillsSync | Should -Match 'SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS'
+        $script:SkillsSync | Should -Match '\bflock\b'
+        $script:SkillsSync | Should -Match 'has_active_runtime_process'
+        $script:SkillsSync | Should -Match 'skills add'
+    }
+}
+
+Describe 'Declarative Kubernetes manifests and render script contract' {
+    BeforeAll {
+        $script:K8sDir = Join-Path $script:RepoRoot 'kubernetes'
+        $script:RenderPs1 = Join-Path $script:K8sDir 'render-manifests.ps1'
+        $script:SoveraignYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'soveraign.yml') -Raw
+        $script:LocalStorageYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'local-storage.yml') -Raw
+        $script:ConfigMapYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'configmap.yml') -Raw
+        $script:ComposeSshYml = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/compose.ssh.yml') -Raw
+    }
+
+    It 'uses .yml for newly authored Kubernetes and Compose override YAML files' {
+        foreach ($name in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'README.md', 'render-manifests.ps1', 'render-manifests.sh') {
+            Test-Path -LiteralPath (Join-Path $script:K8sDir $name) -PathType Leaf | Should -BeTrue -Because $name
+        }
+        @(Get-ChildItem -LiteralPath $script:K8sDir -Filter '*.yaml').Count | Should -Be 0
+    }
+
+    It 'enforces single-instance Recreate strategy, ndots 1 DNS, disabled SA token, Retain storage, and loopback Compose SSH override' {
+        $script:SoveraignYml | Should -Match 'replicas:\s*1'
+        $script:SoveraignYml | Should -Match 'type:\s*Recreate'
+        $script:SoveraignYml | Should -Match 'automountServiceAccountToken:\s*false'
+        $script:SoveraignYml | Should -Match 'name:\s*ndots'
+        $script:SoveraignYml | Should -Match 'value:\s*"1"'
+        $script:SoveraignYml | Should -Match 'privileged:\s*false'
+        $script:SoveraignYml | Should -Not -Match '/var/run/docker\.sock'
+        $script:LocalStorageYml | Should -Match 'persistentVolumeReclaimPolicy:\s*Retain'
+        $script:ComposeSshYml | Should -Match '127\.0\.0\.1:\$\{SOVERAIGN_SSH_PORT:-2222\}'
+        $script:ComposeSshYml | Should -Match 'SYS_CHROOT'
+        $script:ComposeSshYml | Should -Match 'AUDIT_WRITE'
+    }
+
+    It 'renders valid SSH-disabled manifests by default without extra capabilities or unresolved placeholders' {
+        $outDir = Join-Path $TestDrive 'k8s-default'
+        & $script:RenderPs1 -OutputDir $outDir -Namespace 'soveraign-test' -InstanceName 'colleague-01' -TargetArch 'arm64' -ImageVersion '0.1.1'
+        Test-Path -LiteralPath (Join-Path $outDir 'configmap.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $outDir 'soveraign.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $outDir 'local-storage.yml') | Should -BeFalse
+
+        $cm = Get-Content -LiteralPath (Join-Path $outDir 'configmap.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $outDir 'soveraign.yml') -Raw
+        $cm | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $dep | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $cm | Should -Match 'SOVERAIGN_SSH_ENABLED:\s*"false"'
+        $cm | Should -Match 'SOVERAIGN_CODEBELT_SKILLS_ENABLED:\s*"true"'
+        $dep | Should -Match 'image:\s*docker\.io/codebeltnet/soveraign:0\.1\.1'
+        $dep | Should -Not -Match '(?m)^\s*-\s*SYS_CHROOT\b'
+        $dep | Should -Not -Match '(?m)^\s*-\s*AUDIT_WRITE\b'
+    }
+
+    It 'renders SSH-enabled manifests with SYS_CHROOT, AUDIT_WRITE, local storage, and safely quoted values' {
+        $outDir = Join-Path $TestDrive 'k8s-ssh'
+        $pubKeyFile = Join-Path $TestDrive 'operator.pub'
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation' | Set-Content -LiteralPath $pubKeyFile -Encoding utf8NoBOM
+
+        & $script:RenderPs1 `
+            -OutputDir $outDir `
+            -Namespace 'soveraign-test' `
+            -InstanceName 'colleague-ssh' `
+            -TargetArch 'amd64' `
+            -NodeName 'node-01' `
+            -ImageVersion '0.1.1' `
+            -AgentDisplayName 'Digital: Colleague "Test" & Co' `
+            -GitUserName 'Digital Colleague (Bot)' `
+            -GitUserEmail 'colleague@example.invalid' `
+            -EnableSsh `
+            -SshAuthorizedKeysFile $pubKeyFile `
+            -IncludeLocalStorage `
+            -HostDataRoot '/srv/soveraign/colleague-ssh'
+
+        $cm = Get-Content -LiteralPath (Join-Path $outDir 'configmap.yml') -Raw
+        $ls = Get-Content -LiteralPath (Join-Path $outDir 'local-storage.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $outDir 'soveraign.yml') -Raw
+
+        foreach ($doc in @($cm, $ls, $dep)) {
+            $doc | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        }
+        $cm | Should -Match 'SOVERAIGN_SSH_ENABLED:\s*"true"'
+        $cm | Should -Match 'SOVERAIGN_AGENT_DISPLAY_NAME:\s*"Digital: Colleague \\"Test\\" & Co"'
+        $cm | Should -Match 'ssh-ed25519 AAAA'
+        $dep | Should -Match 'SYS_CHROOT'
+        $dep | Should -Match 'AUDIT_WRITE'
+        $dep | Should -Match 'kubernetes\.io/hostname:\s*"node-01"'
+        $ls | Should -Match 'path:\s*"/srv/soveraign/colleague-ssh/home"'
+        $ls | Should -Match 'path:\s*"/srv/soveraign/colleague-ssh/workspace"'
+    }
+
+    It 'rejects invalid parameters, floating tags, private SSH keys, path traversal, and unresolved placeholders' {
+        $badOut = Join-Path $TestDrive 'k8s-bad'
+        { & $script:RenderPs1 -OutputDir $badOut -Namespace 'UPPER_BAD' } | Should -Throw '*DNS-1123*'
+        { & $script:RenderPs1 -OutputDir $badOut -ImageVersion 'latest' } | Should -Throw '*exact semantic version*'
+        { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys '-----BEGIN OPENSSH PRIVATE KEY-----' } | Should -Throw '*private SSH key*'
+        { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys 'not-a-valid-key' } | Should -Throw '*Invalid SSH public key*'
+        { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -HostDataRoot '/srv/soveraign/a' } | Should -Throw '*requires -NodeName*'
+        { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/../etc' } | Should -Throw '*Invalid HostDataRoot*'
+        { & $script:RenderPs1 -OutputDir $script:K8sDir } | Should -Throw '*separate from SourceDir*'
+
+        $tamperedSrc = Join-Path $TestDrive 'k8s-tampered-src'
+        Copy-Item -LiteralPath $script:K8sDir -Destination $tamperedSrc -Recurse
+        Add-Content -LiteralPath (Join-Path $tamperedSrc 'configmap.yml') -Value '  EXTRA: {{UNKNOWN_TOKEN}}'
+        { & $script:RenderPs1 -SourceDir $tamperedSrc -OutputDir (Join-Path $TestDrive 'k8s-tampered-out') } | Should -Throw '*Unresolved placeholder*UNKNOWN_TOKEN*'
     }
 }
 

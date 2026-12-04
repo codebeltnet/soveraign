@@ -15,12 +15,27 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $fixtureDir = Join-Path $repoRoot 'tests/fixtures/dotnet-smoke'
+$k8sDir = Join-Path $repoRoot 'kubernetes'
 $composeFile = Join-Path $repoRoot 'docker/compose.yaml'
 $runId = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $homeVol = "soveraign-smoke-home-$runId"
 $workVol = "soveraign-smoke-work-$runId"
+$sshHomeVol = "soveraign-smoke-ssh-home-$runId"
+$sshWorkVol = "soveraign-smoke-ssh-work-$runId"
+$legacyHomeVol = "soveraign-smoke-legacy-home-$runId"
+$upgradeHomeVol = "soveraign-smoke-upg-home-$runId"
+$upgradeWorkVol = "soveraign-smoke-upg-work-$runId"
+$restoreHomeVol = "soveraign-smoke-rst-home-$runId"
+$restoreWorkVol = "soveraign-smoke-rst-work-$runId"
 $c1 = "soveraign-smoke-1-$runId"
 $c2 = "soveraign-smoke-2-$runId"
+$cSsh1 = "soveraign-smoke-ssh1-$runId"
+$cSsh2 = "soveraign-smoke-ssh2-$runId"
+$cSshLegacy = "soveraign-smoke-sshl-$runId"
+$cSshBad = "soveraign-smoke-sshb-$runId"
+$cUpgrade = "soveraign-smoke-upg-$runId"
+$cRestore = "soveraign-smoke-rst-$runId"
+$cRootMount = "soveraign-smoke-rootmnt-$runId"
 
 function Invoke-CheckedDocker {
     param([Parameter(Mandatory)][string[]] $Args)
@@ -38,7 +53,8 @@ function Invoke-ContainerBash {
     )
     $normalized = $Script -replace "`r", ''
     $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($normalized))
-    Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', "printf '%s' '$b64' | base64 -d | bash -l")
+    $runner = "f=`$(mktemp); trap 'rm -f `"`$f`"' EXIT; printf '%s' '$b64' | base64 -d > `"`$f`"; bash -l `"`$f`""
+    Invoke-CheckedDocker @('exec', $ContainerName, 'bash', '-lc', $runner)
 }
 
 function Assert-Condition {
@@ -134,20 +150,32 @@ echo CLEAN
         $ImageTag
     )
 
-    Start-Sleep -Seconds 2
+    # Wait for initial container startup (including initial Codebelt Agentic skills sync into empty persistent home)
+    $ready = $false
+    for ($i = 0; $i -lt 45; $i++) {
+        $probe = & docker exec $c1 bash -lc 'test -f "$HOME/.config/soveraign/identity.env" && test -f "$HOME/.config/soveraign/skills-state.json" && echo READY' 2>$null
+        if (($probe -join "`n") -match 'READY') {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Seconds 2
+    }
+    Assert-Condition $ready 'Container initialized runtime identity and initial Codebelt Agentic skills into empty persistent home'
 
-    # 5. Non-root runtime, PID 1 tini, UTF-8 locale, architecture, and host isolation
+    # 5. Non-root runtime, PID 1 tini, UTF-8 locale, architecture, host isolation, and SSH disabled by default
     $isPrivileged = (Invoke-CheckedDocker @('inspect', '--format', '{{.HostConfig.Privileged}}', $c1) | Select-Object -Last 1).ToString().Trim()
     Assert-Condition ($isPrivileged -ceq 'false') 'Container runs non-privileged (HostConfig.Privileged=false)'
 
     $sysCheck = (Invoke-CheckedDocker @(
         'exec', $c1, 'bash', '-lc',
-        'echo "UID=$(id -u)"; echo "GID=$(id -g)"; echo "USER=$(whoami)"; echo "ARCH=$(uname -m)"; echo "LANG=$LANG"; echo "PID1=$(cat /proc/1/comm)"; test ! -e /var/run/docker.sock && echo "NO_DOCKER_SOCK=1"'
+        'echo "UID=$(id -u)"; echo "GID=$(id -g)"; echo "USER=$(whoami)"; echo "ARCH=$(uname -m)"; echo "LANG=$LANG"; echo "PID1=$(cat /proc/1/comm)"; test ! -e /var/run/docker.sock && echo "NO_DOCKER_SOCK=1"; ! pgrep -x sshd >/dev/null 2>&1 && echo "SSH_DISABLED_BY_DEFAULT=1"; ! command -v bwrap >/dev/null 2>&1 && echo "NO_BWRAP=1"'
     )) -join "`n"
     Assert-Condition ($sysCheck -match 'UID=1000' -and $sysCheck -match 'GID=1000' -and $sysCheck -match 'USER=agent') 'Container executes as dedicated non-root agent (1000:1000)'
     Assert-Condition ($sysCheck -match 'LANG=en_US\.UTF-8') 'UTF-8 locale en_US.UTF-8 is active'
     Assert-Condition ($sysCheck -match 'PID1=tini') 'tini is PID 1 for signal handling and process reaping'
     Assert-Condition ($sysCheck -match 'NO_DOCKER_SOCK=1') 'Host Docker socket is not exposed inside the container'
+    Assert-Condition ($sysCheck -match 'SSH_DISABLED_BY_DEFAULT=1') 'OpenSSH Server is disabled by default when SOVERAIGN_SSH_ENABLED is not enabled'
+    Assert-Condition ($sysCheck -match 'NO_BWRAP=1') 'Base image omits system bubblewrap per empirical unprivileged container seccomp verification'
     if ($ExpectedArch -ceq 'amd64') {
         Assert-Condition ($sysCheck -match 'ARCH=x86_64') 'Runtime kernel/userland architecture is native x86_64'
     } elseif ($ExpectedArch -ceq 'arm64') {
@@ -203,6 +231,10 @@ cmake --version | head -n 1
 git --version
 gh --version | head -n 1
 ssh -V 2>&1
+/usr/sbin/sshd -V 2>&1 || true
+ip -V
+ss -V
+skills --version
 tmux -V
 curl --version | head -n 1
 wget --version | head -n 1
@@ -225,6 +257,25 @@ helm version --short
 '@ -replace "`r", ''
     $null = Invoke-CheckedDocker @('exec', $c1, 'bash', '-lc', $toolCmd)
     Assert-Condition $true 'All complementary stacks, developer tools, and infrastructure CLIs operate natively'
+
+    # 9b. Verify initial Codebelt Agentic skills provisioning (complete tree, hidden files, agent-smith, deprecated excluded)
+    $skillsInitScript = @'
+set -euo pipefail
+soveraign-sync-skills status
+soveraign-sync-skills verify
+test -f "$HOME/.agents/skills/agent-smith/SKILL.md"
+test -f "$HOME/.agents/skills/agent-smith/references/core-principles.md"
+test -f "$HOME/.agents/skills/dotnet-new-app-slnx/assets/shared/.editorconfig"
+test -f "$HOME/.agents/skills/dotnet-new-app-slnx/assets/shared/.github/workflows/ci-pipeline.yml"
+test -f "$HOME/.agents/skills/dotnet-segregated-assets/assets/.dockerignore"
+test ! -e "$HOME/.agents/skills/skill-creator-agnostic"
+# Seed an unrelated operator custom skill to verify preservation across sync/reconcile/replacement
+mkdir -p "$HOME/.agents/skills/operator-custom-skill"
+printf -- '---\nname: operator-custom-skill\ndescription: Custom test skill\n---\n# Custom\n' > "$HOME/.agents/skills/operator-custom-skill/SKILL.md"
+echo "SKILLS_INITIAL_OK"
+'@
+    $skillsInitOut = (Invoke-ContainerBash -ContainerName $c1 -Script $skillsInitScript) -join "`n"
+    Assert-Condition ($skillsInitOut -match 'SKILLS_INITIAL_OK') 'Initial Codebelt Agentic skills installed with agent-smith, hidden dot-files, complete tree integrity, and deprecated skill-creator-agnostic excluded'
 
     # 10. Post-deployment official runtime installer interface (zero credentials, zero inference)
     $listOut = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-install-runtime', 'list')) -join "`n"
@@ -407,6 +458,10 @@ grep -Fq 'STALE_ATTRIBUTION_LINE' "$HOME/.codex/AGENTS.md"
 
             $installedRuntimes += [pscustomobject]@{ Runtime = $rt; Bin = $bin }
         }
+
+        # Confirm Codebelt skills were reconciled to every installed runtime with identical canonical revision
+        $reconcileCheck = (Invoke-CheckedDocker @('exec', $c1, 'soveraign-sync-skills', 'verify')) -join "`n"
+        Assert-Condition ($reconcileCheck -match 'Verified \d+ Codebelt-managed skill') 'Codebelt Agentic skills reconciled and verified at identical revision across all installed runtimes'
     }
 
     # 10b. Verify attribution merge edge cases (explicit overrides, JSONC/malformed fallback, Freebuff ~/.CLAUDE.md priority)
@@ -552,11 +607,12 @@ echo "GIT_ATTRIBUTION_AND_HOOKS_OK"
         'run', '-d',
         '--name', $c2,
         '-e', 'SOVERAIGN_AGENT_NAME=smoke-agent-v2',
+        '-e', 'SOVERAIGN_SKILLS_REPO=https://127.0.0.1:1/unreachable-on-ordinary-startup.git',
         '-v', "${homeVol}:/home/agent",
         '-v', "${workVol}:/workspace",
         $ImageTag
     )
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 3
 
     $persistScript = @'
 set -e
@@ -564,6 +620,8 @@ cat "$HOME/.agent/marker.txt"
 grep -F "# user-custom-marker" "$HOME/.bashrc"
 cat /workspace/work-marker.txt
 test ! -e /etc/soveraign-sudo-smoke
+test -f "$HOME/.agents/skills/operator-custom-skill/SKILL.md"
+soveraign-sync-skills verify
 echo "SYSTEM_LAYER_RESET=OK"
 '@ -replace "`r", ''
     $persistOut = (Invoke-CheckedDocker @('exec', $c2, 'bash', '-lc', $persistScript)) -join "`n"
@@ -571,13 +629,402 @@ echo "SYSTEM_LAYER_RESET=OK"
         $persistOut -match 'persisted-home-state' -and
         $persistOut -match '# user-custom-marker' -and
         $persistOut -match 'persisted-work-state' -and
-        $persistOut -match 'SYSTEM_LAYER_RESET=OK'
-    ) 'Persistent home, user customizations, and workspace survive container replacement while non-volume system changes reset cleanly'
+        $persistOut -match 'SYSTEM_LAYER_RESET=OK' -and
+        $persistOut -match 'Verified \d+ Codebelt-managed skill'
+    ) 'Persistent home, user customizations, custom skills, Codebelt skills (zero startup GitHub contact), and workspace survive container replacement while system layer resets cleanly'
 
     foreach ($entry in $installedRuntimes) {
         Test-RuntimeExecutable -ContainerName $c2 -Runtime $entry.Runtime -Bin $entry.Bin -Phase 'post-replacement'
         Test-RuntimeAttribution -ContainerName $c2 -Runtime $entry.Runtime -Phase 'post-replacement'
     }
+
+    # 14b. Deterministic Codebelt skills refresh, new-skill discovery, failure preservation, active-runtime deferral, and opt-out
+    $skillsLifecycleScript = @'
+set -euo pipefail
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+UPSTREAM="$WORK_TMP/mock-agentic"
+MOCK_HOME="$WORK_TMP/home"
+mkdir -p "$UPSTREAM/skills/agent-smith/references" \
+         "$UPSTREAM/skills/sample-skill/assets/.github/workflows" \
+         "$UPSTREAM/skills/skill-creator-agnostic" \
+         "$UPSTREAM/skills/retiring-skill" \
+         "$MOCK_HOME"
+
+printf -- '---\nname: agent-smith\ndescription: Core engineering model\n---\n# Agent Smith v1\n' > "$UPSTREAM/skills/agent-smith/SKILL.md"
+printf 'core-v1\n' > "$UPSTREAM/skills/agent-smith/references/core.md"
+printf -- '---\nname: sample-skill\ndescription: Sample skill\n---\n# Sample v1\n' > "$UPSTREAM/skills/sample-skill/SKILL.md"
+printf 'root = true\n' > "$UPSTREAM/skills/sample-skill/assets/.editorconfig"
+printf 'name: ci\n' > "$UPSTREAM/skills/sample-skill/assets/.github/workflows/ci.yml"
+printf -- '---\nname: skill-creator-agnostic\ndescription: DEPRECATED legacy skill\ndisable-model-invocation: true\n---\n# Deprecated\n' > "$UPSTREAM/skills/skill-creator-agnostic/SKILL.md"
+printf -- '---\nname: retiring-skill\ndescription: Active v1 skill\n---\n# Retiring\n' > "$UPSTREAM/skills/retiring-skill/SKILL.md"
+
+git -C "$UPSTREAM" init -b main >/dev/null
+git -C "$UPSTREAM" config user.name "Test"
+git -C "$UPSTREAM" config user.email "test@example.invalid"
+git -C "$UPSTREAM" add -A
+git -C "$UPSTREAM" commit -m "v1" >/dev/null
+SHA_V1="$(git -C "$UPSTREAM" rev-parse HEAD)"
+
+# 1. Opt-out test
+HOME="$WORK_TMP/optout-home" SOVERAIGN_CODEBELT_SKILLS_ENABLED=false SOVERAIGN_SKILLS_REPO="$UPSTREAM" soveraign-sync-skills sync >/dev/null
+test ! -f "$WORK_TMP/optout-home/.config/soveraign/skills-state.json"
+
+# 2. Initial sync into clean HOME + verify hidden files & deprecation exclusion
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills sync >/dev/null
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+test "$(jq -r '.commit' "$MOCK_HOME/.config/soveraign/skills-state.json")" = "$SHA_V1"
+test -f "$MOCK_HOME/.agents/skills/sample-skill/assets/.editorconfig"
+test -f "$MOCK_HOME/.agents/skills/sample-skill/assets/.github/workflows/ci.yml"
+test -f "$MOCK_HOME/.agents/skills/retiring-skill/SKILL.md"
+test ! -e "$MOCK_HOME/.agents/skills/skill-creator-agnostic"
+
+# 3. Preserve custom skill + reconcile when new runtime dir appears
+mkdir -p "$MOCK_HOME/.agents/skills/my-custom-skill" "$MOCK_HOME/.claude" "$MOCK_HOME/.gemini"
+printf -- '---\nname: my-custom-skill\ndescription: User skill\n---\n# Mine\n' > "$MOCK_HOME/.agents/skills/my-custom-skill/SKILL.md"
+HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null
+test -L "$MOCK_HOME/.claude/skills/agent-smith"
+test -L "$MOCK_HOME/.gemini/config/skills/agent-smith"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
+# 4. Upstream v2: update existing skill, add brand-new skill, deprecate retiring-skill
+printf '# Agent Smith v2\n' >> "$UPSTREAM/skills/agent-smith/SKILL.md"
+mkdir -p "$UPSTREAM/skills/brand-new-skill/scripts"
+printf -- '---\nname: brand-new-skill\ndescription: Newly introduced maintained skill\n---\n# New\n' > "$UPSTREAM/skills/brand-new-skill/SKILL.md"
+printf 'echo ok\n' > "$UPSTREAM/skills/brand-new-skill/scripts/run.sh"
+printf -- '---\nname: retiring-skill\ndescription: DEPRECATED skill\ndisable-model-invocation: true\n---\n# Deprecated\n' > "$UPSTREAM/skills/retiring-skill/SKILL.md"
+git -C "$UPSTREAM" add -A
+git -C "$UPSTREAM" commit -m "v2" >/dev/null
+SHA_V2="$(git -C "$UPSTREAM" rev-parse HEAD)"
+
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills refresh >/dev/null
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+test "$(jq -r '.commit' "$MOCK_HOME/.config/soveraign/skills-state.json")" = "$SHA_V2"
+grep -Fq '# Agent Smith v2' "$MOCK_HOME/.agents/skills/agent-smith/SKILL.md"
+test -f "$MOCK_HOME/.agents/skills/brand-new-skill/scripts/run.sh"
+test -L "$MOCK_HOME/.claude/skills/brand-new-skill"
+test ! -e "$MOCK_HOME/.agents/skills/retiring-skill"
+test ! -e "$MOCK_HOME/.claude/skills/retiring-skill"
+test -f "$MOCK_HOME/.agents/skills/my-custom-skill/SKILL.md"
+
+# 5. Failed refresh preserves last known-good installation
+if HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$WORK_TMP/nonexistent-repo" SOVERAIGN_SKILLS_MAX_RETRIES=0 soveraign-sync-skills refresh >/dev/null 2>&1; then
+    echo "UNEXPECTED_REFRESH_SUCCESS" >&2
+    exit 1
+fi
+test "$(jq -r '.lastStatus' "$MOCK_HOME/.config/soveraign/skills-state.json")" = "failed"
+test "$(jq -r '.commit' "$MOCK_HOME/.config/soveraign/skills-state.json")" = "$SHA_V2"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
+echo "SKILLS_LIFECYCLE_OK"
+'@
+    $skillsLifeOut = (Invoke-ContainerBash -ContainerName $c2 -Script $skillsLifecycleScript) -join "`n"
+    Assert-Condition ($skillsLifeOut -match 'SKILLS_LIFECYCLE_OK') 'Codebelt skills lifecycle verified: opt-out, initial sync, hidden files, runtime reconciliation, upstream updates, new-skill discovery, deprecation pruning, failure preservation, and custom skill safety'
+
+    # 14c. Git clone and git worktree under /workspace/<org>/<repo>
+    $worktreeScript = @'
+set -euo pipefail
+mkdir -p /workspace/example-org
+git init --bare /tmp/upstream-smoke.git >/dev/null
+git clone /tmp/upstream-smoke.git /workspace/example-org/sample-repo >/dev/null 2>&1
+cd /workspace/example-org/sample-repo
+echo "v1" > README.md
+git add README.md
+git commit -m "initial" >/dev/null
+git checkout -b feature/worktree-check >/dev/null
+git checkout main >/dev/null
+git worktree add /workspace/example-org/sample-repo-wt feature/worktree-check >/dev/null
+test -f /workspace/example-org/sample-repo-wt/README.md
+git worktree remove /workspace/example-org/sample-repo-wt
+rm -rf /tmp/upstream-smoke.git
+echo "GIT_WORKTREE_OK"
+'@
+    $wtOut = (Invoke-ContainerBash -ContainerName $c2 -Script $worktreeScript) -join "`n"
+    Assert-Condition ($wtOut -match 'GIT_WORKTREE_OK') 'Git clone and worktree workflows operate cleanly under /workspace/<org>/<repo>'
+
+    # 14d. Verify Bash kubernetes/render-manifests.sh and rendered YAML validity with yq
+    $null = Invoke-CheckedDocker @('cp', $k8sDir, "${c2}:/tmp/k8s-templates")
+    $renderShScript = @'
+set -euo pipefail
+cp -r /tmp/k8s-templates /tmp/k8s-work
+chmod +x /tmp/k8s-work/render-manifests.sh
+ssh-keygen -q -t ed25519 -N '' -f /tmp/render-test-key
+/tmp/k8s-work/render-manifests.sh \
+    --source-dir /tmp/k8s-work \
+    --output-dir /tmp/k8s-out-default \
+    --namespace soveraign-smoke \
+    --instance-name agent-01 \
+    --target-arch arm64 \
+    --image-version 0.1.1 >/dev/null
+yq eval '.' /tmp/k8s-out-default/configmap.yml >/dev/null
+yq eval '.' /tmp/k8s-out-default/soveraign.yml >/dev/null
+! grep -Eq '^\s*-\s*SYS_CHROOT\b' /tmp/k8s-out-default/soveraign.yml
+
+/tmp/k8s-work/render-manifests.sh \
+    --source-dir /tmp/k8s-work \
+    --output-dir /tmp/k8s-out-ssh \
+    --namespace soveraign-smoke \
+    --instance-name agent-ssh \
+    --target-arch amd64 \
+    --node-name worker-01 \
+    --image-version 0.1.1 \
+    --agent-display-name 'R&D "Colleague" : 1' \
+    --enable-ssh \
+    --ssh-authorized-keys-file /tmp/render-test-key.pub \
+    --include-local-storage \
+    --host-data-root /srv/soveraign/agent-ssh >/dev/null
+yq eval '.' /tmp/k8s-out-ssh/configmap.yml >/dev/null
+yq eval '.' /tmp/k8s-out-ssh/local-storage.yml >/dev/null
+yq eval '.' /tmp/k8s-out-ssh/soveraign.yml >/dev/null
+test "$(yq eval '.data.SOVERAIGN_AGENT_DISPLAY_NAME' /tmp/k8s-out-ssh/configmap.yml)" = 'R&D "Colleague" : 1'
+grep -Eq '^\s*-\s*SYS_CHROOT\b' /tmp/k8s-out-ssh/soveraign.yml
+grep -Eq '^\s*-\s*AUDIT_WRITE\b' /tmp/k8s-out-ssh/soveraign.yml
+
+# Reject private key input and floating tag
+! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad1 --ssh-authorized-keys-file /tmp/render-test-key >/dev/null 2>&1
+! /tmp/k8s-work/render-manifests.sh --source-dir /tmp/k8s-work --output-dir /tmp/k8s-bad2 --image-version latest >/dev/null 2>&1
+rm -rf /tmp/k8s-work /tmp/k8s-out-default /tmp/k8s-out-ssh /tmp/k8s-bad1 /tmp/k8s-bad2 /tmp/render-test-key /tmp/render-test-key.pub
+echo "RENDER_SH_OK"
+'@
+    $renderShOut = (Invoke-ContainerBash -ContainerName $c2 -Script $renderShScript) -join "`n"
+    Assert-Condition ($renderShOut -match 'RENDER_SH_OK') 'Bash kubernetes/render-manifests.sh validates parameters, preserves YAML escaping, parses cleanly with yq, and rejects private keys and floating tags'
+
+    # 14e. Optional Native SSH end-to-end verification (with SYS_CHROOT + AUDIT_WRITE, non-privileged)
+    $null = Invoke-CheckedDocker @('volume', 'create', $sshHomeVol)
+    $null = Invoke-CheckedDocker @('volume', 'create', $sshWorkVol)
+    $keyGenOut = (Invoke-CheckedDocker @('run', '--rm', $ImageTag, 'bash', '-lc', 'ssh-keygen -q -t ed25519 -N "" -f /tmp/k1 && ssh-keygen -q -t ed25519 -N "" -f /tmp/k2 && echo "PUB1=$(cat /tmp/k1.pub)" && echo "PRIV1=$(base64 -w0 /tmp/k1)" && echo "PUB2=$(cat /tmp/k2.pub)" && echo "PRIV2=$(base64 -w0 /tmp/k2)"')) -join "`n"
+    $pub1 = ([regex]::Match($keyGenOut, '(?m)^PUB1=(.+)$')).Groups[1].Value.Trim()
+    $priv1B64 = ([regex]::Match($keyGenOut, '(?m)^PRIV1=(.+)$')).Groups[1].Value.Trim()
+    $pub2 = ([regex]::Match($keyGenOut, '(?m)^PUB2=(.+)$')).Groups[1].Value.Trim()
+    $priv2B64 = ([regex]::Match($keyGenOut, '(?m)^PRIV2=(.+)$')).Groups[1].Value.Trim()
+
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cSsh1,
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_AGENT_NAME=ssh-agent',
+        '-e', 'SOVERAIGN_INSTANCE_NAME=ssh-smoke-01',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_SSH_PORT=2222',
+        '-e', 'SOVERAIGN_SSH_LISTEN_ADDRESS=127.0.0.1',
+        '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${sshHomeVol}:/home/agent",
+        '-v', "${sshWorkVol}:/workspace",
+        $ImageTag
+    )
+
+    $sshReady = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        $listen = & docker exec $cSsh1 bash -lc 'ss -ltn | grep -q "127\.0\.0\.1:2222" && echo LISTENING' 2>$null
+        if (($listen -join "`n") -match 'LISTENING') { $sshReady = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    Assert-Condition $sshReady 'SSH-enabled container starts sshd deterministically on loopback 127.0.0.1:2222'
+
+    $sshFp1 = ((Invoke-CheckedDocker @('exec', $cSsh1, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    $sshTestScript = @"
+set -euo pipefail
+# Verify private host key is strictly 0600 root:root and unreadable by agent
+test ! -r /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key
+test "`$(sudo -n stat -c '%u:%g:%a' /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key)" = "0:0:600"
+
+TMP_SSH="`$(mktemp -d)"
+trap 'rm -rf "`$TMP_SSH"' EXIT
+printf '%s' '$priv1B64' | base64 -d > "`$TMP_SSH/id_auth"
+printf '%s' '$priv2B64' | base64 -d > "`$TMP_SSH/id_unauth"
+chmod 0600 "`$TMP_SSH/id_auth" "`$TMP_SSH/id_unauth"
+ssh-keyscan -p 2222 -t ed25519 127.0.0.1 > "`$TMP_SSH/known_hosts" 2>/dev/null
+cp "`$TMP_SSH/known_hosts" /home/agent/.config/soveraign/smoke-known-hosts
+
+# 1. Authorized non-interactive command execution + PATH & SOVERAIGN_* environment
+OUT="`$(ssh -i "`$TMP_SSH/id_auth" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@127.0.0.1 'echo "USER=`$(whoami)|AGENT=`$SOVERAIGN_AGENT_NAME|DOTNET=`$(dotnet --version)|PWSH=`$(pwsh --version)"')"
+echo "`$OUT" | grep -Fq 'USER=agent|AGENT=ssh-agent|DOTNET='
+echo "`$OUT" | grep -Fq '|PWSH=PowerShell 7.'
+
+# 2. Interactive PTY allocation
+PTY_OUT="`$(script -q -e -c "ssh -tt -i `$TMP_SSH/id_auth -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=`$TMP_SSH/known_hosts agent@127.0.0.1 'tty && test -t 0 && echo PTY_OK'" /dev/null)"
+echo "`$PTY_OUT" | grep -Fq '/dev/pts/'
+echo "`$PTY_OUT" | grep -Fq 'PTY_OK'
+
+# 3. Unauthorized key rejected, password rejected, root rejected
+! ssh -i "`$TMP_SSH/id_unauth" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@127.0.0.1 'echo NO' 2>/dev/null
+! ssh -p 2222 -o BatchMode=yes -o PubkeyAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@127.0.0.1 'echo NO' 2>/dev/null
+! ssh -i "`$TMP_SSH/id_auth" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" root@127.0.0.1 'echo NO' 2>/dev/null
+
+# 4. SFTP upload & download round-trip
+echo "sftp-roundtrip-payload" > "`$TMP_SSH/up.txt"
+printf 'put %s/up.txt /workspace/sftp-smoke.txt\nget /workspace/sftp-smoke.txt %s/down.txt\n' "`$TMP_SSH" "`$TMP_SSH" \
+    | sftp -b - -i "`$TMP_SSH/id_auth" -P 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" agent@127.0.0.1 >/dev/null
+test "`$(cat "`$TMP_SSH/down.txt")" = "sftp-roundtrip-payload"
+
+# 5. SSH TCP local forwarding
+python3 -c '
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"FORWARD_OK")
+    def log_message(self, *a): pass
+with socketserver.TCPServer(("127.0.0.1", 18081), H) as s:
+    s.handle_request()
+' &
+SRV_PID=`$!
+sleep 1
+ssh -f -N -i "`$TMP_SSH/id_auth" -p 2222 -o BatchMode=yes -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="`$TMP_SSH/known_hosts" -L 18080:127.0.0.1:18081 agent@127.0.0.1
+FWD_PID=`$(pgrep -nf '18080:127.0.0.1:18081' || true)
+FWD_RESP="`$(curl -fsS http://127.0.0.1:18080)"
+test "`$FWD_RESP" = "FORWARD_OK"
+kill "`$FWD_PID" 2>/dev/null || true
+wait "`$SRV_PID" 2>/dev/null || true
+
+# 6. Append manual authorized_key outside managed block to test persistence across replacement
+printf '%s\n' '$pub2' >> /home/agent/.ssh/authorized_keys
+echo "SSH_E2E_OK"
+"@
+    $sshE2eOut = (Invoke-ContainerBash -ContainerName $cSsh1 -Script $sshTestScript) -join "`n"
+    Assert-Condition ($sshE2eOut -match 'SSH_E2E_OK') 'SSH verified end-to-end: 0600 root host key, pubkey auth, non-interactive PATH/env, interactive PTY, unauthorized/password/root rejection, SFTP, and TCP forwarding'
+
+    # Replace SSH container on same persistent volumes and verify identical host key + both keys work
+    $null = Invoke-CheckedDocker @('rm', '-f', $cSsh1)
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cSsh2,
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_AGENT_NAME=ssh-agent',
+        '-e', 'SOVERAIGN_INSTANCE_NAME=ssh-smoke-01',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_SSH_PORT=2222',
+        '-e', 'SOVERAIGN_SSH_LISTEN_ADDRESS=127.0.0.1',
+        '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${sshHomeVol}:/home/agent",
+        '-v', "${sshWorkVol}:/workspace",
+        $ImageTag
+    )
+    Start-Sleep -Seconds 3
+    $sshFp2 = ((Invoke-CheckedDocker @('exec', $cSsh2, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    Assert-Condition ($sshFp1 -ceq $sshFp2) "SSH host key fingerprint persists identically across container replacement ($sshFp2)"
+
+    $sshReconnectScript = @"
+set -euo pipefail
+TMP_SSH="`$(mktemp -d)"
+trap 'rm -rf "`$TMP_SSH"' EXIT
+printf '%s' '$priv1B64' | base64 -d > "`$TMP_SSH/id1"
+printf '%s' '$priv2B64' | base64 -d > "`$TMP_SSH/id2"
+chmod 0600 "`$TMP_SSH/id1" "`$TMP_SSH/id2"
+# Strict known_hosts check from BEFORE container replacement proves identical host identity
+ssh -i "`$TMP_SSH/id1" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/agent/.config/soveraign/smoke-known-hosts agent@127.0.0.1 'echo DECL_OK' | grep -Fxq 'DECL_OK'
+ssh -i "`$TMP_SSH/id2" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/agent/.config/soveraign/smoke-known-hosts agent@127.0.0.1 'echo MANUAL_OK' | grep -Fxq 'MANUAL_OK'
+echo "SSH_REPLACEMENT_OK"
+"@
+    $sshReOut = (Invoke-ContainerBash -ContainerName $cSsh2 -Script $sshReconnectScript) -join "`n"
+    Assert-Condition ($sshReOut -match 'SSH_REPLACEMENT_OK') 'SSH reconnects strictly with pre-replacement known_hosts and preserves both declarative and manually added authorized_keys'
+
+    # Legacy pilot host key preservation
+    $null = Invoke-CheckedDocker @('volume', 'create', $legacyHomeVol)
+    $legacyFp = ((Invoke-CheckedDocker @('run', '--rm', '-v', "${legacyHomeVol}:/home/agent", $ImageTag, 'bash', '-lc', 'mkdir -p /home/agent/.ssh/host_keys && ssh-keygen -q -t ed25519 -N "" -f /home/agent/.ssh/host_keys/ssh_host_ed25519_key && ssh-keygen -lf /home/agent/.ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cSshLegacy,
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${legacyHomeVol}:/home/agent",
+        $ImageTag
+    )
+    Start-Sleep -Seconds 3
+    $preservedFp = ((Invoke-CheckedDocker @('exec', $cSshLegacy, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    Assert-Condition ($legacyFp -ceq $preservedFp) 'Existing compatible pilot SSH host keys are preserved automatically'
+
+    # SSH startup failure propagation
+    $badSshOut = & docker run --name $cSshBad -e SOVERAIGN_SSH_ENABLED=true -e SOVERAIGN_SSH_PORT=99999 -e SOVERAIGN_CODEBELT_SKILLS_ENABLED=false $ImageTag 2>&1
+    Assert-Condition ($LASTEXITCODE -ne 0 -and (($badSshOut -join "`n") -match 'Invalid SOVERAIGN_SSH_PORT')) 'SSH startup configuration failures propagate transparently with non-zero exit code'
+
+    # 14f. Simulated v0.1.0 -> v0.1.1 upgrade + file-first backup and isolated restore + root-owned PVC mountpoint init
+    $null = Invoke-CheckedDocker @('volume', 'create', $upgradeHomeVol)
+    $null = Invoke-CheckedDocker @('volume', 'create', $upgradeWorkVol)
+    $seedV010Script = @"
+set -euo pipefail
+mkdir -p /home/agent/.local/bin /home/agent/.codex /home/agent/.config/gh /home/agent/.ssh /workspace/pilot-org/pilot-repo
+printf '#!/usr/bin/env bash\necho mock-v010-runtime\n' > /home/agent/.local/bin/mock-rt
+chmod +x /home/agent/.local/bin/mock-rt
+printf '{"token":"mock-auth"}\n' > /home/agent/.codex/auth.json
+printf 'github.com:\n  user: pilot-synth\n' > /home/agent/.config/gh/hosts.yml
+printf '%s\n' '$pub2' > /home/agent/.ssh/authorized_keys
+chmod 0700 /home/agent/.ssh
+chmod 0600 /home/agent/.ssh/authorized_keys
+printf '# pilot custom bashrc\n' > /home/agent/.bashrc
+printf 'pilot-repo-file\n' > /workspace/pilot-org/pilot-repo/README.md
+echo SEEDED_V010
+"@
+    $null = Invoke-CheckedDocker @('run', '--rm', '-v', "${upgradeHomeVol}:/home/agent", '-v', "${upgradeWorkVol}:/workspace", $ImageTag, 'bash', '-lc', ($seedV010Script -replace "`r", ''))
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cUpgrade,
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${upgradeHomeVol}:/home/agent",
+        '-v', "${upgradeWorkVol}:/workspace",
+        $ImageTag
+    )
+    Start-Sleep -Seconds 3
+    $upgVerify = (Invoke-CheckedDocker @('exec', $cUpgrade, 'bash', '-lc', 'set -e; test "$(/home/agent/.local/bin/mock-rt)" = "mock-v010-runtime"; grep -Fq "mock-auth" /home/agent/.codex/auth.json; grep -Fq "pilot-synth" /home/agent/.config/gh/hosts.yml; grep -Fq "# pilot custom bashrc" /home/agent/.bashrc; grep -Fq "pilot-repo-file" /workspace/pilot-org/pilot-repo/README.md; test "$(grep -c ssh-ed25519 /home/agent/.ssh/authorized_keys)" -eq 2; echo UPGRADE_V010_OK')) -join "`n"
+    Assert-Condition ($upgVerify -match 'UPGRADE_V010_OK') 'Upgrade from v0.1.0 persistent state preserves runtimes, provider/GitHub auth, dotfiles, repositories, and existing authorized_keys'
+
+    # Backup & isolated restore drill
+    $null = Invoke-CheckedDocker @('stop', '-t', '5', $cUpgrade)
+    $null = Invoke-CheckedDocker @('volume', 'create', $restoreHomeVol)
+    $null = Invoke-CheckedDocker @('volume', 'create', $restoreWorkVol)
+    $backupRestoreCmd = @'
+set -euo pipefail
+tar --numeric-owner -czpf /tmp/backup.tar.gz -C /source home workspace
+find /target/home -mindepth 1 -delete
+find /target/workspace -mindepth 1 -delete
+tar --numeric-owner -xzpf /tmp/backup.tar.gz -C /target
+chown 1000:1000 /target/home /target/workspace
+echo RESTORED_OK
+'@ -replace "`r", ''
+    $brOut = (Invoke-CheckedDocker @(
+        'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/bash',
+        '-v', "${upgradeHomeVol}:/source/home:ro",
+        '-v', "${upgradeWorkVol}:/source/workspace:ro",
+        '-v', "${restoreHomeVol}:/target/home",
+        '-v', "${restoreWorkVol}:/target/workspace",
+        $ImageTag, '-lc', $backupRestoreCmd
+    )) -join "`n"
+    Assert-Condition ($brOut -match 'RESTORED_OK') 'File-first backup archive created and extracted cleanly into isolated volumes'
+
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cRestore,
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '-v', "${restoreHomeVol}:/home/agent",
+        '-v', "${restoreWorkVol}:/workspace",
+        $ImageTag
+    )
+    Start-Sleep -Seconds 3
+    $rstCheck = (Invoke-CheckedDocker @('exec', $cRestore, 'bash', '-lc', 'set -e; test "$(stat -c %u:%g /home/agent /workspace | tr "\n" " ")" = "1000:1000 1000:1000 "; test "$(sudo -n stat -c %u:%g:%a /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key)" = "0:0:600"; grep -Fq "pilot-synth" /home/agent/.config/gh/hosts.yml; grep -Fq "pilot-repo-file" /workspace/pilot-org/pilot-repo/README.md; echo ISOLATED_RESTORE_OK')) -join "`n"
+    Assert-Condition ($rstCheck -match 'ISOLATED_RESTORE_OK') 'Isolated restoration boots cleanly with 1000:1000 home/workspace ownership and 0600 root SSH host keys intact'
+
+    # Non-privileged root-owned PVC mountpoint initialization (simulating fresh Kubernetes ext4 PVC without privileged initContainer)
+    $rootMntOut = (Invoke-CheckedDocker @(
+        'run', '--rm',
+        '--name', $cRootMount,
+        '--tmpfs', '/home/agent:uid=0,gid=0,mode=0755',
+        '--tmpfs', '/workspace:uid=0,gid=0,mode=0755',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        $ImageTag, 'bash', '-lc', 'set -e; test "$(stat -c %u:%g /home/agent /workspace | tr "\n" " ")" = "1000:1000 1000:1000 "; test -f /home/agent/.config/soveraign/identity.env; touch /workspace/writable-ok; echo ROOT_PVC_INIT_OK'
+    )) -join "`n"
+    Assert-Condition ($rootMntOut -match 'ROOT_PVC_INIT_OK') 'Entrypoint initializes root-owned empty persistent mounts to 1000:1000 without privileged init containers'
 
     # 15. Optional external Docker engine check (when explicitly authorized)
     if ($ExternalDockerHost) {
@@ -590,6 +1037,6 @@ echo "SYSTEM_LAYER_RESET=OK"
     Write-Host '=== All Soveraign container smoke tests PASSED ==='
 }
 finally {
-    & docker rm -f $c1 $c2 2>$null | Out-Null
-    & docker volume rm -f $homeVol $workVol 2>$null | Out-Null
+    & docker rm -f $c1 $c2 $cSsh1 $cSsh2 $cSshLegacy $cSshBad $cUpgrade $cRestore $cRootMount 2>$null | Out-Null
+    & docker volume rm -f $homeVol $workVol $sshHomeVol $sshWorkVol $legacyHomeVol $upgradeHomeVol $upgradeWorkVol $restoreHomeVol $restoreWorkVol 2>$null | Out-Null
 }
