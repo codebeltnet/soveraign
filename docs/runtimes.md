@@ -77,14 +77,29 @@ All provisioned attribution settings and global instruction files reside under `
 - **Idempotent updates and reconciliation:** Re-running `soveraign-install-runtime <runtime>` or `soveraign-install-runtime update <runtime>` reconciles Soveraign-owned rule files and delimited Markdown blocks (`<!-- soveraign:identity-first-attribution:start -->` ... `<!-- soveraign:identity-first-attribution:end -->`) without duplicating blocks or array entries.
 - **No global Git hook override:** Soveraign deliberately does **not** set `git config --global core.hooksPath` or install a custom Git hook framework. Repository-local hooks (such as Husky, `pre-commit`, or custom `.git/hooks/commit-msg` DCO validators), configured Git author/committer identities, legitimate human/synth co-authorship, licensing notices, and mandatory disclosures remain completely unaffected.
 
-### 3.3 Separation of Responsibilities with Codebelt Agentic
+### 3.3 Codebelt Agentic Skills Provisioning and Runtime Discovery
 
-Soveraign and [Codebelt Agentic](https://github.com/codebeltnet/agentic) maintain a clean separation of responsibilities without introducing any mandatory dependency between them:
+Soveraign and [Codebelt Agentic](https://github.com/codebeltnet/agentic) maintain a clean separation of responsibilities while giving every default instance consistent engineering skills:
 
-- **Soveraign owns:** Persistent synth identity (`entrypoint.sh` managed Git identity and instance metadata), native runtime attribution settings, global attribution instructions, and idempotent post-deployment provisioning (`soveraign-install-runtime`). Soveraign operates fully independently without Codebelt Agentic.
-- **Codebelt Agentic owns (optional complement):** Deterministic commit identity selection (`git commit`, `git bot commit`, `git our commit`), pre-commit and post-commit `Co-authored-by` trailer validation (`skills/git-visual-commits` and `scripts/validate-commit-trailers.ps1`), and release-note contributor attribution (`skills/git-remote-release`).
+- **Soveraign owns:** Persistent synth identity (`entrypoint.sh`), native runtime attribution settings, global attribution instructions, post-deployment runtime provisioning (`soveraign-install-runtime`), and deterministic Codebelt Agentic skills provisioning, reconciliation, and bounded refresh (`soveraign-sync-skills`). Operators can opt out at any time via `SOVERAIGN_CODEBELT_SKILLS_ENABLED=false`, and Soveraign remains fully operational without Codebelt Agentic.
+- **Codebelt Agentic owns:** The authoritative maintained skill catalogue (`agent-smith`, `git-visual-commits`, `validate-commit-trailers.ps1`, `git-remote-release`, and complementary skills), excluding deprecated skills such as `skill-creator-agnostic`.
 
-When Codebelt Agentic skills are installed inside a Soveraign instance (for example under `/home/agent/.agent/skills` or runtime-native skill paths), Soveraign's native settings and global instructions complement them directly by suppressing vendor trailers at the runtime layer while deferring workflow validation and release attribution to the skills.
+`soveraign-sync-skills` installs maintained skills globally via the official `skills` CLI into persistent `/home/agent/.agents/skills`, verifies complete directory trees (including `references/`, `scripts/`, `assets/`, and hidden dot-prefixed files) by SHA-256, and reconciles per-skill symlinks into each installed runtime's verified native global skill path:
+
+| Runtime | Verified Global Skill Discovery Path | Reconciliation Mechanism |
+|---|---|---|
+| **Codex** (`codex`) | `~/.agents/skills/` | Canonical install root (native) |
+| **Claude Code** (`claude`) | `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/` | Per-skill symlink to `~/.agents/skills/<name>` |
+| **Antigravity** (`agy`) | `~/.gemini/config/skills/` (plus `~/.gemini/antigravity-cli/skills/` if present) | Per-skill symlink to `~/.agents/skills/<name>` |
+| **OpenCode** (`opencode`) | `${XDG_CONFIG_HOME:-~/.config}/opencode/skills/` | Per-skill symlink to `~/.agents/skills/<name>` |
+| **GitHub Copilot CLI** (`copilot`) | `${COPILOT_HOME:-~/.copilot}/skills/` | Per-skill symlink to `~/.agents/skills/<name>` |
+| **Freebuff** (`freebuff`) | `~/.agents/skills/` (and `~/.claude/skills/`) | Canonical install root (native) |
+
+Running `soveraign-install-runtime` reconciles Codebelt skills automatically when additional runtimes are installed or updated. Once valid skills are present in persistent `/home/agent`, ordinary container startup reconciles offline and never contacts GitHub.
+
+### 3.4 Empirical Finding on Codex and System `bubblewrap`
+
+During the `v0.1.0` pilot, OpenAI Codex CLI logged a warning that system `bubblewrap` (`bwrap`) was not on `PATH` and fell back to its bundled binary. Empirical testing inside unprivileged Ubuntu 26.04 containers (`privileged: false`, default container seccomp, no `CAP_SYS_ADMIN`) confirmed that even when system `bubblewrap` is installed, invoking `bwrap` fails to create nested Linux namespaces (`Creating new namespace failed: Operation not permitted`). Installing `bubblewrap` into `docker/Dockerfile` would silence the warning without delivering functional nested sandboxing; therefore Soveraign omits `bubblewrap` from the base image and preserves container/host/VM isolation rather than weakening seccomp or granting `CAP_SYS_ADMIN`.
 
 ## 4. Provider Authentication, Subscription Ownership, and Delegation
 
@@ -224,4 +239,5 @@ Perform all initial interactive logins inside the target instance via `docker ex
 |---|---|---|
 | Base image excludes all vendor runtimes and credentials | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`) |
 | `soveraign-install-runtime` install, update, `--version`, primary auth CLI flags (`codex login --help`, `claude auth --help`, `agy --help`), identity-first attribution settings & global instructions (safe merge, idempotency, reconciliation, and persistence), Git hook coexistence, and post-replacement execution for all six runtimes | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`, zero credentials / zero inference) |
-| Live interactive provider authentication (`codex login --device-auth`, `claude auth login`, `agy` code-paste), credential persistence without desktop keyring, and live engineering tasks (including live commit/PR attribution checks) | **Awaiting manual acceptance** | Operator verification on first native ARM64 deployment ([docs/manual-acceptance.md](manual-acceptance.md)) |
+| `soveraign-sync-skills` initial provisioning, complete tree integrity (including hidden files), deprecated skill exclusion (`skill-creator-agnostic`), runtime reconciliation, offline persistence, upstream refresh/discovery, failure preservation, and operator skill preservation | **Verified in automated CI** | `scripts/Test-SoveraignContainer.ps1` (native `amd64` & `arm64`) |
+| Live interactive provider authentication (`codex login --device-auth`, `claude auth login`, `agy` code-paste), credential persistence without desktop keyring, GitHub CLI auth, Orca remote execution, and live engineering tasks | **Manual acceptance** | Demonstrated on `v0.1.0` Oracle ARM64/CRI-O pilot; re-verify for `v0.1.1` per [docs/manual-acceptance.md](manual-acceptance.md) |

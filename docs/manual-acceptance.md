@@ -4,9 +4,9 @@ Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately ru
 
 ## Prerequisites
 
-- A Linux execution host (native AMD64 or native ARM64) running Docker Engine and Docker Compose v2.
-- A verified Soveraign image tag or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.0`).
-- Authorized provider accounts/subscriptions (or dedicated scoped API keys) complying with the applicable provider terms in [docs/runtimes.md](runtimes.md).
+- A Linux execution host (native AMD64 or native ARM64) running Docker Engine + Docker Compose v2, and/or a Kubernetes cluster (for example Oracle Cloud ARM64 Kubernetes + CRI-O).
+- A verified Soveraign image tag or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.1`).
+- Authorized provider accounts/subscriptions (or dedicated scoped API keys) complying with the applicable provider terms in [docs/runtimes.md](runtimes.md), plus the digital colleague's authorized GitHub account for GitHub CLI verification.
 
 ## Test 1: Independent Instance Isolation and Remote SSH + `tmux` Survival
 
@@ -98,3 +98,15 @@ Automated CI smoke tests (`scripts/Test-SoveraignContainer.ps1`) deliberately ru
    docker run --rm ubuntu:26.04 uname -m
    ```
 3. **Pass criteria:** Backup restores cleanly with intact permissions (`1000:1000`), and authorized external Docker builds succeed while the Soveraign container remains `privileged: false` without host `/var/run/docker.sock`.
+
+## Test 7: Kubernetes / CRI-O Deployment, Optional SSH, GitHub Auth, Codebelt Skills, and Orca Interoperability
+
+Perform this acceptance test on the target Kubernetes/CRI-O environment (such as the Oracle Cloud ARM64 cluster) using the version-aligned `v0.1.1` GitHub Release assets (without imperative patches or manual package installs):
+
+1. **Declarative deployment & DNS (`ndots: 1`):** Download `configmap.yml`, `local-storage.yml`, `soveraign.yml`, and `render-manifests.ps1`/`.sh` for `v0.1.1`, render with `--enable-ssh` and your operator public key (`*.pub`), inspect, and apply. Confirm the Pod starts cleanly with `dnsConfig.options[ndots=1]` and `SYS_CHROOT` + `AUDIT_WRITE`.
+2. **Native SSH & host-key persistence:** Verify the SHA256 host key fingerprint from `kubectl logs`, establish `kubectl port-forward`, configure `~/.ssh/config`, and verify interactive PTY shell, non-interactive command execution (`PATH`, `dotnet`, `pwsh`), SFTP, and SSH forwarding. Run `kubectl rollout restart deployment/<instance>` and confirm reconnection succeeds with the identical host key fingerprint and zero manual `sshd` setup.
+3. **Provider auth, live inference, and Codebelt skills discovery:** Provision `codex`, `claude`, and `antigravity` via `soveraign-install-runtime`, complete native headless login for each, confirm `soveraign-sync-skills verify` passes and `agent-smith` is discovered in live sessions, and run live inference through each provider.
+4. **GitHub CLI authentication & persistence:** Run `gh auth login --hostname github.com --git-protocol https --web`, `gh auth setup-git --hostname github.com`, and `gh auth status --hostname github.com` using the digital colleague's authorized account. Verify authenticated clone into `/workspace/<org>/<repo>` (without performing unauthorized remote mutations) and confirm `gh auth status` survives Pod replacement.
+5. **Orca interoperability & real engineering task:** Connect Orca over SSH using the `~/.ssh/config` alias, allow Orca's managed remote server to provision, open `/workspace/<org>/<repo>` (verifying a Git-backed workspace rather than plain `/workspace`), check remote `hostname`/`uname -m`/available runtimes, and execute a real engineering task involving file operations, dependency restore, compilation, tests, and functional execution. Verify disconnection and reconnection.
+6. **Upgrade from existing `v0.1.0` pilot instance:** Back up the pilot's `/home/agent` and `/workspace`, render `v0.1.1` manifests referencing the existing PVCs, inspect `kubectl diff`, apply, and verify all existing runtimes, provider auth, GitHub auth, SSH host/authorized keys, repositories, task history, and newly provisioned Codebelt skills work without reauthentication or data loss.
+7. **Durable Kubernetes kill switch:** Confirm `kubectl scale deployment/<instance> --replicas=0` stops the instance durably (unlike deleting a Pod alone) and `kubectl scale ... --replicas=1` resumes with persistent state intact.

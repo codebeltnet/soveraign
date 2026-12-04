@@ -33,9 +33,10 @@ The following interfaces constitute Soveraign's public compatibility surface. In
 | `/home/agent` | `1000:1000` | Agent home directory, runtime auth, runtime attribution configs & global instruction files, conversation history, skills, MCP config, shell customizations | Instance-scoped persistent volume (`<instance>_soveraign_home`) |
 | `/home/agent/.local/bin` | `1000:1000` | User-installed native binaries (including `claude`, `agy`, `copilot`) | Persists across container replacement |
 | `/home/agent/.local/npm-global` | `1000:1000` | User-level global npm packages (`NPM_CONFIG_PREFIX`, including `codex`, `opencode`, `freebuff`) | Persists across container replacement |
-| `/home/agent/.agent/skills` | `1000:1000` | Agent Skills directory | Persists across container replacement |
+| `/home/agent/.agent/skills` | `1000:1000` | Operator-managed Agent Skills directory | Persists across container replacement |
+| `/home/agent/.agents/skills` | `1000:1000` | Canonical global `skills` CLI directory (Codebelt Agentic maintained skills + operator global skills) | Persists across container replacement |
 | `/home/agent/.agent/mcp` | `1000:1000` | MCP configuration directory | Persists across container replacement |
-| `/home/agent/.config/soveraign/` | `1000:1000` | Entrypoint-managed `identity.env` and `gitconfig` include | Regenerated from runtime env on startup |
+| `/home/agent/.config/soveraign/` | `1000:1000` | Entrypoint-managed `identity.env`, `gitconfig` include, `skills-state.json`, and optional `ssh/host_keys/` (`0600 root:root` private keys, `0644` public keys) | Persists across container replacement (`identity.env` / `gitconfig` reconciled on startup) |
 | `/home/agent/.cache` | `1000:1000` | Package and build caches | Instance-scoped persistent cache volume (`<instance>_soveraign_cache`) |
 | `/workspace` | `1000:1000` | Repositories, Git worktrees, and active development workspaces | Instance-scoped persistent volume (`<instance>_soveraign_workspace`) |
 | `/etc/soveraign/identity` | Read-only mount | Optional shared declarative identity/personality configuration | Operator-managed read-only mount |
@@ -57,13 +58,25 @@ Skeleton defaults in `/etc/soveraign/skel` (`.bashrc`, `.bash_profile`, `.tmux.c
 | `SOVERAIGN_WORKSPACE_DIR` | `/workspace` | Working directory path initialized by entrypoint. |
 | `SOVERAIGN_PERSONALITY_DIR` | `/etc/soveraign/identity` | Path to optional read-only shared declarative identity/personality files. |
 | `DOCKER_HOST` | *(unset)* | Optional explicit endpoint for an isolated external rootless or remote Docker engine. |
+| `SOVERAIGN_SSH_ENABLED` | `false` | Optional native OpenSSH Server toggle (`true` / `false`). Disabled by default. |
+| `SOVERAIGN_SSH_PORT` | `2222` | Listen port for optional OpenSSH Server when enabled (`1`-`65535`). |
+| `SOVERAIGN_SSH_LISTEN_ADDRESS` | `127.0.0.1` | Listen address for optional OpenSSH Server when enabled (defaults to container loopback). |
+| `SOVERAIGN_SSH_AUTHORIZED_KEYS` | *(unset)* | Optional newline-separated OpenSSH public keys merged safely into `~/.ssh/authorized_keys` inside managed markers. Never supply private keys. |
+| `SOVERAIGN_SSH_AUTHORIZED_KEYS_FILE` | *(unset)* | Optional path to a readable file of OpenSSH public keys merged safely into `~/.ssh/authorized_keys`. |
+| `SOVERAIGN_SSH_HOST_KEY_DIR` | `/home/agent/.config/soveraign/ssh/host_keys` | Persistent directory storing instance SSH host keys (`0600 root:root` private keys, `0644` public keys). |
+| `SOVERAIGN_CODEBELT_SKILLS_ENABLED` | `true` | Enables default Codebelt Agentic skills provisioning and reconciliation; set `false` to opt out. |
+| `SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS` | `86400` | Automatic Codebelt skills refresh interval in seconds (default 24 hours; `0` disables automatic interval refresh). |
+| `SOVERAIGN_SKILLS_REPO` | `https://github.com/codebeltnet/agentic` | Authoritative upstream Git repository URL for Codebelt Agentic skills. |
+| `SOVERAIGN_SKILLS_REF` | `main` | Upstream Git branch/ref tracked by `soveraign-sync-skills`. |
 | `TZ` | `UTC` | Container timezone. |
 
 ### 2.4 Operational Commands
 
-- `/usr/local/bin/soveraign-entrypoint` — Non-root startup initializer invoked by `tini` (zero vendor downloads or network calls).
-- `/usr/local/bin/soveraign-install-runtime <list|codex|claude|antigravity|opencode|copilot|freebuff|update|all>` — Official post-deployment installer and updater for supported agent runtimes into persistent `~/.local`, also applying and reconciling identity-first attribution settings and global instructions safely and idempotently under persistent `/home/agent`.
-- `docker/compose.yaml` — Reference instance-scoped Compose deployment definition (`privileged: false`, standard Docker confinement).
+- `/usr/local/bin/soveraign-entrypoint` — Non-root startup initializer invoked by `tini` (zero vendor runtime downloads; reconciles existing skills offline without contacting GitHub; optionally launches OpenSSH Server in foreground when `SOVERAIGN_SSH_ENABLED=true`).
+- `/usr/local/bin/soveraign-install-runtime <list|codex|claude|antigravity|opencode|copilot|freebuff|update|all>` — Official post-deployment installer and updater for supported agent runtimes into persistent `~/.local`, also applying and reconciling identity-first attribution settings, global instructions, and Codebelt skills links safely and idempotently under persistent `/home/agent`.
+- `/usr/local/bin/soveraign-sync-skills <status|sync|refresh|reconcile|verify>` — Deterministic provisioning, offline runtime reconciliation, complete tree integrity verification, and bounded refresh for maintained Codebelt Agentic skills.
+- `docker/compose.yaml` — Reference instance-scoped Compose deployment definition (`privileged: false`, standard Docker confinement, zero exposed ports by default), with optional loopback SSH override `examples/compose.ssh.yml`.
+- `kubernetes/` (`configmap.yml`, `local-storage.yml`, `soveraign.yml`, `render-manifests.ps1`, `render-manifests.sh`) — Ordinary declarative Kubernetes deployment manifests and validation/rendering helpers published as version-aligned GitHub Release assets.
 
 ## 3. OCI Image Tagging Policy
 

@@ -54,6 +54,33 @@ ssh operator@execution-host
 docker exec -it <instance-name> tmux attach -t work
 ```
 
+### Optional Native SSH Connectivity (Docker Compose & Kubernetes)
+
+OpenSSH Server is included in the image and **disabled by default** (`SOVERAIGN_SSH_ENABLED=false`). To enable direct loopback-only SSH into a Docker Compose instance (for interactive SSH or SSH-based remote IDEs such as Orca without exposing SSH publicly):
+
+1. Add your operator SSH **public** key (`*.pub`, never a private key) to `SOVERAIGN_SSH_AUTHORIZED_KEYS` in your private `.env` file.
+2. Start with the optional loopback override [examples/compose.ssh.yml](../examples/compose.ssh.yml):
+   ```bash
+   docker compose -f docker/compose.yaml -f examples/compose.ssh.yml --env-file .env up -d
+   ```
+3. Inspect the persistent host key fingerprint (`docker logs <instance-name> | grep SHA256:`) and connect to `127.0.0.1:2222` as user `agent`.
+
+For Kubernetes deployments (loopback `127.0.0.1:2222` with `kubectl port-forward`, CRI-O `SYS_CHROOT`/`AUDIT_WRITE` capabilities, and persistent host keys), follow [kubernetes/README.md](../kubernetes/README.md).
+
+### Optional GitHub CLI Authentication and Workspace Layout
+
+Clone Git repositories into independent per-repository directories under `/workspace/<organization>/<repository>` rather than initializing `/workspace` itself as a Git repository. If the digital colleague requires authenticated GitHub operations using its authorized GitHub account:
+
+```bash
+gh auth login --hostname github.com --git-protocol https --web
+gh auth setup-git --hostname github.com
+gh auth status --hostname github.com
+```
+
+### Codebelt Agentic Skills Maintenance
+
+By default (`SOVERAIGN_CODEBELT_SKILLS_ENABLED=true`), maintained [Codebelt Agentic](https://github.com/codebeltnet/agentic) skills are installed into persistent `/home/agent/.agents/skills` and reconciled across installed runtimes without contacting GitHub during ordinary startup when valid skills already exist. Use `soveraign-sync-skills status`, `soveraign-sync-skills verify`, `soveraign-sync-skills reconcile`, and `soveraign-sync-skills refresh` to inspect or refresh them, or set `SOVERAIGN_CODEBELT_SKILLS_ENABLED=false` to opt out.
+
 ### What Survives Disconnects, Restarts, and Replacements
 
 | Event | Live `tmux` Sessions & Processes | Container Writable Layer (e.g., `sudo apt-get` packages) | Persistent Volumes (`/home/agent`, `/workspace`, `/home/agent/.cache`) |
@@ -223,11 +250,11 @@ Soveraign never auto-updates running deployments. Upgrade intentionally:
 
 1. Review [CHANGELOG.md](../CHANGELOG.md) and [docs/compatibility.md](compatibility.md) for breaking changes or migration notes.
 2. Back up `<instance>_soveraign_home` and `<instance>_soveraign_workspace` before major or minor upgrades.
-3. Update `SOVERAIGN_IMAGE` in your private `.env` file to an exact Docker Hub release or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.0` or `docker.io/codebeltnet/soveraign:0.1.0@sha256:...`). Optionally verify it first with `gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.0 --repo codebeltnet/soveraign`. Floating tags (`0.1`, `0`) never trigger replacement on their own. A running container changes only when you pull and recreate it.
+3. Update `SOVERAIGN_IMAGE` in your private `.env` file to an exact Docker Hub release or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.1` or `docker.io/codebeltnet/soveraign:0.1.1@sha256:...`). Optionally verify it first with `gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.1 --repo codebeltnet/soveraign`. Floating tags (`0.1`, `0`) never trigger replacement on their own. A running container changes only when you pull and recreate it.
 4. Pull and recreate the container while keeping volumes attached:
    ```bash
    docker compose -f docker/compose.yaml --env-file .env pull
    docker compose -f docker/compose.yaml --env-file .env up -d --force-recreate
    ```
 5. Re-run any instance provisioning script if you rely on OS packages installed outside `/home/agent` and `/workspace`.
-6. Verify identity, toolchains, persisted workspaces, dotfiles, and post-deployment runtimes in `~/.local`.
+6. Verify identity, toolchains, persisted workspaces, dotfiles, post-deployment runtimes in `~/.local`, provider and GitHub auth, SSH host keys (if enabled), and Codebelt skills (`soveraign-sync-skills status`). Existing `v0.1.0` volumes upgrade to `v0.1.1` in place without reauthentication or data loss. For Kubernetes upgrades and durable `kubectl scale --replicas=0` kill switches, see [kubernetes/README.md](../kubernetes/README.md).
