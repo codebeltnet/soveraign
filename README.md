@@ -39,7 +39,7 @@ Soveraign is **not** another AI coding agent, custom harness, inference gateway,
   - `copilot` (GitHub Copilot CLI)
   - `freebuff` (Freebuff)
 - **Codebelt Agentic skills provisioning (`soveraign-sync-skills`):** Default global provisioning, offline runtime reconciliation, complete tree integrity verification, and bounded 24-hour refresh of maintained [Codebelt Agentic](https://github.com/codebeltnet/agentic) skills (with explicit opt-out via `SOVERAIGN_CODEBELT_SKILLS_ENABLED=false`).
-- **Declarative Docker Compose & Kubernetes deployments:** Independently scoped Docker Compose volumes (`docker/compose.yaml`, optional loopback SSH via `examples/compose.ssh.yml`) and ordinary `.yml` Kubernetes manifests ([kubernetes/README.md](kubernetes/README.md)) published as version-aligned GitHub Release assets, with optional deterministic SSH, persistent `tmux` sessions, and operator-controlled lifecycle controls.
+- **Declarative Docker Compose & Kubernetes deployments:** First-class parity across Linux Docker hosts, **AMD64 Linux containers through Docker Desktop on Windows**, and native ARM64/AMD64 Kubernetes clusters — with instance-scoped named volumes (`docker/compose.yaml` plus standalone GitHub Release `compose.yml`, `compose.ssh.yml`, and `agent.env.example`), ordinary `.yml` Kubernetes manifests and optional private SSH Services ([kubernetes/README.md](kubernetes/README.md)), declarative Git identity and `git bot` alias reconciliation, durable private SSH connectivity ([docs/remote-connectivity.md](docs/remote-connectivity.md)), persistent `tmux` sessions, and operator-controlled lifecycle controls.
 
 ## Quick Start
 
@@ -52,7 +52,9 @@ gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.1 --repo codebel
 
 Every stable release publishes `MAJOR`, `MAJOR.MINOR`, and `MAJOR.MINOR.PATCH` tags (for example `0`, `0.1`, `0.1.1`). There is never a `latest` tag. Pin an exact version or digest, and upgrade deliberately (see [docs/release.md](docs/release.md)).
 
-> **Deploying on Kubernetes?** Follow the self-contained **[Kubernetes Operator Guide](kubernetes/README.md)** using the version-aligned `.yml` manifests published with each GitHub Release.
+> **Deploying on Kubernetes or configuring durable private SSH?** Follow the self-contained **[Kubernetes Operator Guide](kubernetes/README.md)** and **[Remote SSH Connectivity Guide](docs/remote-connectivity.md)** using the version-aligned `.yml` assets published with each GitHub Release.
+>
+> **Deploying with Docker Compose (Linux or Docker Desktop on Windows)?** Download the standalone `compose.yml`, `compose.ssh.yml`, and `agent.env.example` release assets (or use `docker/compose.yaml` from a repository checkout) — Docker named volumes preserve Linux-native permissions and symlinks automatically. Native Windows agent environments remain outside this release's scope.
 
 ### 1. Configure an Instance (Outside Version Control)
 
@@ -102,7 +104,8 @@ pwsh -NoProfile -File ./scripts/Test-SoveraignContainer.ps1 -ImageTag docker.io/
 
 | Document | Scope |
 |---|---|
-| [Kubernetes Operator Guide](kubernetes/README.md) | Self-contained Kubernetes deployment, ConfigMaps, local storage, DNS `ndots: 1`, optional SSH, CRI-O capabilities, GitHub auth, Codebelt skills, Orca, upgrades, and recovery |
+| [Kubernetes Operator Guide](kubernetes/README.md) | Self-contained Kubernetes deployment, ConfigMaps, declarative Git identity, local storage, DNS `ndots: 1`, optional SSH, CRI-O capabilities, GitHub auth, Codebelt skills, Orca, upgrades, and recovery |
+| [Remote SSH Connectivity](docs/remote-connectivity.md) | `kubectl port-forward`, private LAN/LoadBalancer Services, WireGuard VPN, optional Tailscale Operator & host VPN, Docker Compose interface binding, `~/.ssh/config`, Orca, and firewall/ACL policy |
 | [Architecture & Principles](docs/architecture.md) | Governing principles, ubiquitous language, identity vs. subscription ownership, lifecycles, and ADRs |
 | [Public Compatibility Contract](docs/compatibility.md) | SemVer compatibility surface, environment variables, instance-scoped layout, and upgrade policy |
 | [Release Engineering & Distribution](docs/release.md) | Docker Hub distribution, semantic version tags, build-once release lifecycle, attestations, and operator prerequisites |

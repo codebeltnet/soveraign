@@ -36,7 +36,7 @@ The following interfaces constitute Soveraign's public compatibility surface. In
 | `/home/agent/.agent/skills` | `1000:1000` | Operator-managed Agent Skills directory | Persists across container replacement |
 | `/home/agent/.agents/skills` | `1000:1000` | Canonical global `skills` CLI directory (Codebelt Agentic maintained skills + operator global skills) | Persists across container replacement |
 | `/home/agent/.agent/mcp` | `1000:1000` | MCP configuration directory | Persists across container replacement |
-| `/home/agent/.config/soveraign/` | `1000:1000` | Entrypoint-managed `identity.env`, `gitconfig` include, `skills-state.json`, and optional `ssh/host_keys/` (`0600 root:root` private keys, `0644` public keys) | Persists across container replacement (`identity.env` / `gitconfig` reconciled on startup) |
+| `/home/agent/.config/soveraign/` | `1000:1000` | Entrypoint-managed `identity.env`, `git-identity.env` (managed Git identity reconciliation state), `skills-state.json`, and optional `ssh/host_keys/` (`0600 root:root` private keys, `0644` public keys) | Persists across container replacement (`identity.env` and `~/.gitconfig` identity/alias reconciled on startup) |
 | `/home/agent/.cache` | `1000:1000` | Package and build caches | Instance-scoped persistent cache volume (`<instance>_soveraign_cache`) |
 | `/workspace` | `1000:1000` | Repositories, Git worktrees, and active development workspaces | Instance-scoped persistent volume (`<instance>_soveraign_workspace`) |
 | `/etc/soveraign/identity` | Read-only mount | Optional shared declarative identity/personality configuration | Operator-managed read-only mount |
@@ -53,14 +53,16 @@ Skeleton defaults in `/etc/soveraign/skel` (`.bashrc`, `.bash_profile`, `.tmux.c
 | `SOVERAIGN_CONTAINER_NAME` | Value of `SOVERAIGN_INSTANCE_NAME` | Optional explicit Docker container name override. |
 | `SOVERAIGN_AGENT_NAME` | `agent` | Logical identifier for the agent (exported and displayed in prompt/`tmux`). |
 | `SOVERAIGN_AGENT_DISPLAY_NAME` | Value of `SOVERAIGN_AGENT_NAME` | Human-readable display name for the agent. |
-| `SOVERAIGN_GIT_USER_NAME` | *(unset)* | Configures `user.name` in managed `~/.config/soveraign/gitconfig` (included by `~/.gitconfig`). |
-| `SOVERAIGN_GIT_USER_EMAIL` | *(unset)* | Configures `user.email` in managed `~/.config/soveraign/gitconfig` (included by `~/.gitconfig`). |
+| `SOVERAIGN_GIT_USER_NAME` | *(unset)* | Digital colleague Git `user.name` (must be paired with `SOVERAIGN_GIT_USER_EMAIL`). Reconciles global `user.name`, `user.email`, and `alias.bot` (`git bot commit`) directly in `~/.gitconfig`, preserves unrelated settings, and fails fast on conflicts. |
+| `SOVERAIGN_GIT_USER_EMAIL` | *(unset)* | Digital colleague Git `user.email` (must be paired with `SOVERAIGN_GIT_USER_NAME`). Never set to the human operator's identity automatically. |
 | `SOVERAIGN_WORKSPACE_DIR` | `/workspace` | Working directory path initialized by entrypoint. |
 | `SOVERAIGN_PERSONALITY_DIR` | `/etc/soveraign/identity` | Path to optional read-only shared declarative identity/personality files. |
 | `DOCKER_HOST` | *(unset)* | Optional explicit endpoint for an isolated external rootless or remote Docker engine. |
 | `SOVERAIGN_SSH_ENABLED` | `false` | Optional native OpenSSH Server toggle (`true` / `false`). Disabled by default. |
-| `SOVERAIGN_SSH_PORT` | `2222` | Listen port for optional OpenSSH Server when enabled (`1`-`65535`). |
-| `SOVERAIGN_SSH_LISTEN_ADDRESS` | `127.0.0.1` | Listen address for optional OpenSSH Server when enabled (defaults to container loopback). |
+| `SOVERAIGN_SSH_PORT` | `2222` | Listen port for optional OpenSSH Server inside the container when enabled (`1`-`65535`). |
+| `SOVERAIGN_SSH_LISTEN_ADDRESS` | `127.0.0.1` | Listen address for optional OpenSSH Server inside the container (defaults to loopback; set explicitly to `0.0.0.0` only for private Kubernetes Services or host-bound Docker Compose SSH). |
+| `SOVERAIGN_SSH_BIND_ADDRESS` | `127.0.0.1` | Docker Compose (`compose.ssh.yml`) host interface IP to bind published SSH on (loopback default; configurable to a private LAN or host VPN IP). |
+| `SOVERAIGN_SSH_HOST_PORT` | Value of `SOVERAIGN_SSH_PORT` (`2222`) | Docker Compose (`compose.ssh.yml`) published host TCP port for SSH (enables multiple instances on distinct host ports). |
 | `SOVERAIGN_SSH_AUTHORIZED_KEYS` | *(unset)* | Optional newline-separated OpenSSH public keys merged safely into `~/.ssh/authorized_keys` inside managed markers. Never supply private keys. |
 | `SOVERAIGN_SSH_AUTHORIZED_KEYS_FILE` | *(unset)* | Optional path to a readable file of OpenSSH public keys merged safely into `~/.ssh/authorized_keys`. |
 | `SOVERAIGN_SSH_HOST_KEY_DIR` | `/home/agent/.config/soveraign/ssh/host_keys` | Persistent directory storing instance SSH host keys (`0600 root:root` private keys, `0644` public keys). |
@@ -75,8 +77,8 @@ Skeleton defaults in `/etc/soveraign/skel` (`.bashrc`, `.bash_profile`, `.tmux.c
 - `/usr/local/bin/soveraign-entrypoint` — Non-root startup initializer invoked by `tini` (zero vendor runtime downloads; reconciles existing skills offline without contacting GitHub; optionally launches OpenSSH Server in foreground when `SOVERAIGN_SSH_ENABLED=true`).
 - `/usr/local/bin/soveraign-install-runtime <list|codex|claude|antigravity|opencode|copilot|freebuff|update|all>` — Official post-deployment installer and updater for supported agent runtimes into persistent `~/.local`, also applying and reconciling identity-first attribution settings, global instructions, and Codebelt skills links safely and idempotently under persistent `/home/agent`.
 - `/usr/local/bin/soveraign-sync-skills <status|sync|refresh|reconcile|verify>` — Deterministic provisioning, offline runtime reconciliation, complete tree integrity verification, and bounded refresh for maintained Codebelt Agentic skills.
-- `docker/compose.yaml` — Reference instance-scoped Compose deployment definition (`privileged: false`, standard Docker confinement, zero exposed ports by default), with optional loopback SSH override `examples/compose.ssh.yml`.
-- `kubernetes/` (`configmap.yml`, `local-storage.yml`, `soveraign.yml`, `render-manifests.ps1`, `render-manifests.sh`) — Ordinary declarative Kubernetes deployment manifests and validation/rendering helpers published as version-aligned GitHub Release assets.
+- `docker/compose.yaml` (and version-aligned standalone GitHub Release assets `compose.yml`, `compose.ssh.yml`, `agent.env.example`) — Reference instance-scoped Compose deployment definition (`privileged: false`, named volumes by default for Linux-native filesystem semantics including Docker Desktop on Windows, zero exposed ports by default), with optional configurable private SSH override `examples/compose.ssh.yml`.
+- `kubernetes/` (`configmap.yml`, `local-storage.yml`, `soveraign.yml`, `ssh-service.yml`, `ssh-service-tailscale.yml`, `render-manifests.ps1`, `render-manifests.sh`) — Ordinary declarative Kubernetes deployment manifests, optional private SSH Services, and validation/rendering helpers published as version-aligned GitHub Release assets.
 
 ## 3. OCI Image Tagging Policy
 

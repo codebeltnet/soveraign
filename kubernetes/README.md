@@ -33,7 +33,7 @@ Follow this path to go from a clean cluster to a running Soveraign instance pinn
    $version = 'v0.1.1'
    $base = "https://github.com/codebeltnet/soveraign/releases/download/$version"
    New-Item -ItemType Directory -Path ./soveraign-k8s -Force | Out-Null
-   foreach ($file in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'render-manifests.ps1') {
+   foreach ($file in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'ssh-service.yml', 'ssh-service-tailscale.yml', 'render-manifests.ps1') {
        Invoke-WebRequest -Uri "$base/$file" -OutFile "./soveraign-k8s/$file"
    }
    ```
@@ -44,7 +44,7 @@ Follow this path to go from a clean cluster to a running Soveraign instance pinn
    VERSION="v0.1.1"
    BASE="https://github.com/codebeltnet/soveraign/releases/download/${VERSION}"
    mkdir -p ./soveraign-k8s
-   for file in configmap.yml local-storage.yml soveraign.yml render-manifests.sh; do
+   for file in configmap.yml local-storage.yml soveraign.yml ssh-service.yml ssh-service-tailscale.yml render-manifests.sh; do
        curl -fsSL "${BASE}/${file}" -o "./soveraign-k8s/${file}"
    done
    chmod +x ./soveraign-k8s/render-manifests.sh
@@ -167,6 +167,7 @@ Network filesystems are not categorically prohibited, but active agent state inc
 ### How Kubernetes ConfigMaps Work Here
 
 - **What `configmap.yml` contains:** Non-sensitive application-level environment variables (`SOVERAIGN_INSTANCE_NAME`, `SOVERAIGN_AGENT_NAME`, `SOVERAIGN_AGENT_DISPLAY_NAME`, `SOVERAIGN_GIT_USER_NAME`, `SOVERAIGN_GIT_USER_EMAIL`, `TZ`, optional SSH settings, and Codebelt skills settings).
+- **Declarative Git identity and `git-visual-commits` compatibility:** Set **both** `SOVERAIGN_GIT_USER_NAME` and `SOVERAIGN_GIT_USER_EMAIL` to the dedicated digital colleague's identity (never the human operator's). On every startup, `soveraign-entrypoint` idempotently reconciles global `user.name`, `user.email`, and the `git bot` alias (`alias.bot`, required by Codebelt Agentic's `git-visual-commits` skill) directly in `/home/agent/.gitconfig` while preserving unrelated Git settings, aliases, and operator customizations. You never need to configure Git identity or `alias.bot` manually after declarative deployment. If conflicting Git identity configuration exists (for example an unmanaged conflicting entry in `~/.gitconfig`, duplicate keys, an overriding `include.path`, or conflicting `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variables), startup fails fast with a clear diagnostic error rather than silently misattributing commits. Keep GitHub CLI authentication (`gh auth login`) separate from Git commit attribution.
 - **How `soveraign.yml` consumes it:** The Deployment mounts the ConfigMap via `envFrom: [{ configMapRef: ... }]`, populating the exact same Soveraign environment variables documented in [docs/compatibility.md](../docs/compatibility.md).
 - **Never store secrets in a ConfigMap:** ConfigMaps are stored unencrypted in etcd by default and are visible to anyone with ConfigMap read access. Never put API keys, OAuth tokens, passwords, or private SSH keys in `configmap.yml`. Only SSH *public* keys (`*.pub`) belong in `SOVERAIGN_SSH_AUTHORIZED_KEYS`. If you genuinely need to inject a secret environment variable, create a native Kubernetes `Secret` out-of-band and reference it explicitly.
 - **When changes take effect:** Updating a ConfigMap does not update environment variables inside an already-running container. After `kubectl apply -f ./rendered/configmap.yml`, replace the Pod cleanly with `kubectl -n <namespace> rollout restart deployment/<instance>`.
@@ -204,7 +205,15 @@ When enabled (`--enable-ssh` / `-EnableSsh`):
 
 - `soveraign-entrypoint` generates a persistent instance `ed25519` host key once in `/home/agent/.config/soveraign/ssh/host_keys` (`0600 root:root` private key, `0644` public key) and preserves it across Pod replacements. Existing compatible pilot keys under `~/.ssh/host_keys` or `~/.ssh` are automatically preserved.
 - Declarative public keys from `SOVERAIGN_SSH_AUTHORIZED_KEYS` are merged cleanly inside managed markers in `~/.ssh/authorized_keys`, preserving any manually added keys.
-- `sshd` binds strictly to loopback (`127.0.0.1:2222` by default), allows only `agent`, requires public-key authentication (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no`), keeps privilege separation enabled, supports interactive PTYs, non-interactive commands, SFTP, and local/Unix-socket forwarding for remote IDEs, and runs in foreground under `tini` so failures propagate immediately to `kubectl logs` and Pod status.
+- `sshd` binds strictly to loopback (`127.0.0.1:2222` by default for `kubectl port-forward`), or to an explicit network-accessible address (such as `0.0.0.0`) when paired with an optional private Kubernetes Service (`ssh-service.yml` or `ssh-service-tailscale.yml`). It allows only `agent`, requires public-key authentication (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no`), keeps privilege separation enabled, supports interactive PTYs, non-interactive commands, SFTP, and local/Unix-socket forwarding for remote IDEs, and runs in foreground under `tini` so failures propagate immediately to `kubectl logs` and Pod status.
+
+### Durable Private SSH Connectivity Options
+
+Retain `kubectl port-forward` as your zero-additional-infrastructure fallback and diagnostic path, or configure a durable private SSH endpoint once in `~/.ssh/config` and Orca (see the complete guide in [docs/remote-connectivity.md](../docs/remote-connectivity.md)):
+
+- **Zero-infrastructure fallback (`kubectl port-forward`):** Default loopback `SOVERAIGN_SSH_LISTEN_ADDRESS="127.0.0.1"` with no Kubernetes Service.
+- **Private LAN / LoadBalancer / WireGuard VPN (`ssh-service.yml`):** Render with `--enable-ssh --ssh-listen-address 0.0.0.0 --include-ssh-service --ssh-service-type LoadBalancer` (or `ClusterIP`/`NodePort` behind an existing WireGuard VPN). Confirm your LoadBalancer allocates private addresses only and enforce firewall/NetworkPolicy restrictions.
+- **Optional Tailscale Kubernetes Operator (`ssh-service-tailscale.yml`):** Render with `--enable-ssh --ssh-listen-address 0.0.0.0 --include-tailscale-ssh-service --tailscale-hostname colleague-01 --tailscale-tags tag:soveraign-ssh`. Uses Tailscale's officially supported Layer-3 TCP `loadBalancerClass: tailscale` exposure with Tailscale ACLs. Tailscale stays strictly outside the Soveraign image, and **Tailscale Funnel is never used**.
 
 ### CRI-O Capabilities and Pod Security Admission
 
@@ -260,7 +269,7 @@ Pilot verification on Kubernetes with CRI-O established that non-privileged Open
    ssh soveraign-colleague-01
    ```
 
-6. **Reconnecting after Pod replacement:** Because the host key persists in `/home/agent/.config/soveraign/ssh/host_keys`, simply restart `kubectl -n soveraign port-forward deployment/colleague-01 2222:2222` and run `ssh soveraign-colleague-01`. No `known_hosts` warning, package reinstall, or manual `sshd` restart is needed.
+6. **Reconnecting after Pod replacement:** Existing live SSH sessions terminate when a Pod is replaced, as expected. Because the host key persists in `/home/agent/.config/soveraign/ssh/host_keys`, new SSH and remote IDE connections succeed immediately through the same private Service endpoint (or after restarting `kubectl port-forward`) with zero `known_hosts` warnings, package reinstalls, or manual `sshd` reconfiguration.
 
 ## 7. Provision Official AI Runtimes and Complete Native Authentication
 
@@ -390,8 +399,9 @@ kubectl -n soveraign rollout restart deployment/colleague-01
 kubectl -n soveraign rollout status deployment/colleague-01
 ```
 
-Re-establish `kubectl port-forward` and reconnect via SSH (no `known_hosts` change, no SSH reinstall). Inside **[Soveraign Container]**, confirm:
+Re-establish `kubectl port-forward` (if using loopback port-forward) or connect directly to your durable private Kubernetes Service endpoint via SSH (existing live SSH sessions terminate during Pod replacement; new connections succeed immediately with no `known_hosts` change, no SSH reinstall, and no SSH reconfiguration). Inside **[Soveraign Container]**, confirm:
 
+- `git config --global --get user.name`, `git config --global --get user.email`, and `git config --global --get alias.bot` match the digital colleague's declared identity, and both `git commit` and `git bot commit` attribute commits accurately.
 - `soveraign-install-runtime list` shows all previously installed runtimes under `/home/agent/.local`.
 - `soveraign-sync-skills verify` passes without contacting GitHub.
 - Provider auth status (`codex login status`, `claude auth status --text`), `gh auth status`, and `/workspace/<org>/<repo>` remain intact.
@@ -454,6 +464,8 @@ sudo tar --numeric-owner -czpf "/var/backups/soveraign-colleague-01-$(date -u +%
 | SSH fails with `chroot("/run/sshd"): Operation not permitted [preauth]` | Missing `SYS_CHROOT` capability on CRI-O | Re-render with `--enable-ssh` (`-EnableSsh`) so `SYS_CHROOT` and `AUDIT_WRITE` are present in `securityContext.capabilities.add`. |
 | Non-interactive SSH works, interactive terminal fails (`linux_audit_write_entry failed`) | Missing `AUDIT_WRITE` capability on CRI-O | Re-render with `--enable-ssh` (`-EnableSsh`) and verify `AUDIT_WRITE` is added. |
 | SSH connection refused on `127.0.0.1:2222` | `SOVERAIGN_SSH_ENABLED` is `false` or port-forward stopped | Check `kubectl -n <ns> logs deployment/<instance>` for `Soveraign SSH enabled` and confirm `kubectl port-forward` is active. |
+| SSH works over `kubectl port-forward` but fails through a Kubernetes Service | `SOVERAIGN_SSH_LISTEN_ADDRESS` is still `127.0.0.1` or firewall/NetworkPolicy blocks traffic | Re-render with `--ssh-listen-address 0.0.0.0` alongside `--include-ssh-service` or `--include-tailscale-ssh-service`, verify `kubectl -n <ns> get endpoints <instance>-ssh`, and check firewall/NetworkPolicy/VPN ACL rules. |
+| Pod exits on startup with `Conflicting global Git identity` or `Incomplete declarative Git identity` | Only one of `SOVERAIGN_GIT_USER_NAME` / `SOVERAIGN_GIT_USER_EMAIL` is set, or an unmanaged `~/.gitconfig` / `include.path` / `GIT_AUTHOR_*` value disagrees | Set both `SOVERAIGN_GIT_USER_NAME` and `SOVERAIGN_GIT_USER_EMAIL` in `configmap.yml`, and remove or align the conflicting entry in `/home/agent/.gitconfig` or environment variables. |
 | `Permission denied (publickey)` | Public key missing or wrong permissions on `~/.ssh` | Confirm `~/.ssh` is `0700`, `~/.ssh/authorized_keys` is `0600` owned by `1000:1000`, and your public key is present. |
 | Pod stuck in `Pending` | Local PV node name or host directory mismatch | Run `kubectl -n <ns> describe pod -l app.kubernetes.io/instance=<instance>` and verify `nodeAffinity` matches `kubectl get nodes` and PVCs are `Bound`. |
 | Orca opens a plain folder instead of Git repo | Project path pointed to `/workspace` instead of a Git checkout | Clone into `/workspace/<org>/<repo>` and open `/workspace/<org>/<repo>` in Orca. |
