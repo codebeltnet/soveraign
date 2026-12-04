@@ -32,6 +32,15 @@ SSH_LISTEN_ADDRESS="127.0.0.1"
 SSH_AUTHORIZED_KEYS=""
 SSH_AUTHORIZED_KEYS_FILE=""
 
+INCLUDE_SSH_SERVICE=false
+SSH_SERVICE_TYPE="ClusterIP"
+SSH_SERVICE_PORT=""
+SSH_LOAD_BALANCER_CLASS=""
+
+INCLUDE_TAILSCALE_SSH_SERVICE=false
+TAILSCALE_HOSTNAME=""
+TAILSCALE_TAGS=""
+
 DISABLE_CODEBELT_SKILLS=false
 SKILLS_REFRESH_INTERVAL="86400"
 
@@ -72,6 +81,13 @@ Options:
   --ssh-listen-address <ip>              SSH listen address (default: 127.0.0.1)
   --ssh-authorized-keys <pubkey>         Inline OpenSSH public key(s) (never a private key)
   --ssh-authorized-keys-file <path>      File containing OpenSSH public key(s) (for example ~/.ssh/id_ed25519.pub)
+  --include-ssh-service                  Also render generic ssh-service.yml (requires --enable-ssh and non-loopback --ssh-listen-address)
+  --ssh-service-type <type>              Service type: ClusterIP (default), LoadBalancer, or NodePort
+  --ssh-service-port <1-65535>           Service TCP port (default: matches --ssh-port)
+  --ssh-load-balancer-class <class>      Optional spec.loadBalancerClass when --ssh-service-type is LoadBalancer
+  --include-tailscale-ssh-service        Also render ssh-service-tailscale.yml (requires --enable-ssh and non-loopback --ssh-listen-address)
+  --tailscale-hostname <name>            Tailscale MagicDNS hostname (default: --instance-name)
+  --tailscale-tags <tags>                Optional comma-separated Tailscale ACL tags (for example tag:soveraign-ssh)
   --disable-codebelt-skills              Opt out of default Codebelt Agentic skills provisioning
   --skills-refresh-interval <seconds>    Skills refresh interval in seconds (default: 86400; 0 disables auto-refresh)
   --cpu-request <qty>                    CPU request (default: 500m)
@@ -185,6 +201,13 @@ while [[ $# -gt 0 ]]; do
         --ssh-listen-address)      SSH_LISTEN_ADDRESS="${2:-}"; shift 2 ;;
         --ssh-authorized-keys)     SSH_AUTHORIZED_KEYS="${2:-}"; shift 2 ;;
         --ssh-authorized-keys-file) SSH_AUTHORIZED_KEYS_FILE="${2:-}"; shift 2 ;;
+        --include-ssh-service)     INCLUDE_SSH_SERVICE=true; shift ;;
+        --ssh-service-type)        SSH_SERVICE_TYPE="${2:-}"; shift 2 ;;
+        --ssh-service-port)        SSH_SERVICE_PORT="${2:-}"; shift 2 ;;
+        --ssh-load-balancer-class) SSH_LOAD_BALANCER_CLASS="${2:-}"; shift 2 ;;
+        --include-tailscale-ssh-service) INCLUDE_TAILSCALE_SSH_SERVICE=true; shift ;;
+        --tailscale-hostname)      TAILSCALE_HOSTNAME="${2:-}"; shift 2 ;;
+        --tailscale-tags)          TAILSCALE_TAGS="${2:-}"; shift 2 ;;
         --disable-codebelt-skills) DISABLE_CODEBELT_SKILLS=true; shift ;;
         --skills-refresh-interval) SKILLS_REFRESH_INTERVAL="${2:-}"; shift 2 ;;
         --cpu-request)             CPU_REQUEST="${2:-}"; shift 2 ;;
@@ -226,6 +249,9 @@ assert_no_control_chars "agent-display-name" "${AGENT_DISPLAY_NAME}"
 [[ -n "${AGENT_DISPLAY_NAME// /}" ]] || die "agent-display-name must not be empty."
 assert_no_control_chars "git-user-name" "${GIT_USER_NAME}"
 assert_no_control_chars "git-user-email" "${GIT_USER_EMAIL}"
+if [[ ( -n "${GIT_USER_NAME// /}" && -z "${GIT_USER_EMAIL// /}" ) || ( -z "${GIT_USER_NAME// /}" && -n "${GIT_USER_EMAIL// /}" ) ]]; then
+    die "Both --git-user-name and --git-user-email must be specified together so Soveraign configures global Git identity and the git bot alias consistently."
+fi
 if [[ -n "${GIT_USER_EMAIL}" && ! "${GIT_USER_EMAIL}" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]]; then
     die "Invalid git-user-email '${GIT_USER_EMAIL}'."
 fi
@@ -239,6 +265,38 @@ fi
 if [[ ! "${SSH_LISTEN_ADDRESS}" =~ ^[0-9A-Fa-f:.]+$ ]]; then
     die "Invalid ssh-listen-address '${SSH_LISTEN_ADDRESS}'."
 fi
+case "${SSH_SERVICE_TYPE}" in
+    ClusterIP|LoadBalancer|NodePort) ;;
+    *) die "Invalid ssh-service-type '${SSH_SERVICE_TYPE}'. Expected ClusterIP, LoadBalancer, or NodePort." ;;
+esac
+if [[ "${INCLUDE_SSH_SERVICE}" == "true" && "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ]]; then
+    die "--include-ssh-service and --include-tailscale-ssh-service are mutually exclusive."
+fi
+if [[ ( "${INCLUDE_SSH_SERVICE}" == "true" || "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ) && "${ENABLE_SSH}" != "true" ]]; then
+    die "Rendering an SSH Kubernetes Service requires --enable-ssh."
+fi
+if [[ ( "${INCLUDE_SSH_SERVICE}" == "true" || "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ) && ( "${SSH_LISTEN_ADDRESS}" =~ ^127\. || "${SSH_LISTEN_ADDRESS}" == "::1" ) ]]; then
+    die "Kubernetes SSH Services route traffic to the Pod IP and cannot reach loopback '${SSH_LISTEN_ADDRESS}'. Pass an explicit network-accessible listener address such as --ssh-listen-address 0.0.0.0."
+fi
+EFFECTIVE_SSH_SERVICE_PORT="${SSH_SERVICE_PORT:-${SSH_PORT}}"
+if [[ ! "${EFFECTIVE_SSH_SERVICE_PORT}" =~ ^[0-9]+$ ]] || (( EFFECTIVE_SSH_SERVICE_PORT < 1 || EFFECTIVE_SSH_SERVICE_PORT > 65535 )); then
+    die "Invalid ssh-service-port '${EFFECTIVE_SSH_SERVICE_PORT}'. Expected an integer between 1 and 65535."
+fi
+if [[ -n "${SSH_LOAD_BALANCER_CLASS}" ]]; then
+    if [[ "${INCLUDE_SSH_SERVICE}" != "true" || "${SSH_SERVICE_TYPE}" != "LoadBalancer" ]]; then
+        die "--ssh-load-balancer-class is valid only with --include-ssh-service and --ssh-service-type LoadBalancer."
+    fi
+    if [[ ! "${SSH_LOAD_BALANCER_CLASS}" =~ ^[a-z0-9]([-a-z0-9./]{0,251}[a-z0-9])?$ ]]; then
+        die "Invalid ssh-load-balancer-class '${SSH_LOAD_BALANCER_CLASS}'."
+    fi
+fi
+EFFECTIVE_TAILSCALE_HOSTNAME="${TAILSCALE_HOSTNAME:-${INSTANCE_NAME}}"
+if [[ "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ]]; then
+    assert_dns1123_label "tailscale-hostname" "${EFFECTIVE_TAILSCALE_HOSTNAME}"
+    if [[ -n "${TAILSCALE_TAGS}" && ! "${TAILSCALE_TAGS}" =~ ^tag:[A-Za-z0-9-]+(,tag:[A-Za-z0-9-]+)*$ ]]; then
+        die "Invalid tailscale-tags '${TAILSCALE_TAGS}'. Expected comma-separated Tailscale tags (for example tag:soveraign-ssh)."
+    fi
+fi
 RESOLVED_AUTH_KEYS="$(resolve_authorized_keys)"
 
 if [[ ! "${SKILLS_REFRESH_INTERVAL}" =~ ^[0-9]+$ ]]; then
@@ -251,11 +309,15 @@ assert_k8s_quantity "cpu-limit" "${CPU_LIMIT}"
 assert_k8s_quantity "memory-limit" "${MEMORY_LIMIT}"
 
 CONFIGMAP_NAME="${INSTANCE_NAME}-config"
+SSH_SERVICE_NAME="${INSTANCE_NAME}-ssh"
 EFFECTIVE_HOME_PVC="${HOME_PVC_NAME:-${INSTANCE_NAME}-home}"
 EFFECTIVE_WORKSPACE_PVC="${WORKSPACE_PVC_NAME:-${INSTANCE_NAME}-workspace}"
 assert_dns1123_label "configmap-name" "${CONFIGMAP_NAME}"
 assert_dns1123_label "home-pvc" "${EFFECTIVE_HOME_PVC}"
 assert_dns1123_label "workspace-pvc" "${EFFECTIVE_WORKSPACE_PVC}"
+if [[ "${INCLUDE_SSH_SERVICE}" == "true" || "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ]]; then
+    assert_dns1123_label "ssh-service-name" "${SSH_SERVICE_NAME}"
+fi
 
 HOME_PV_NAME="${NAMESPACE}-${EFFECTIVE_HOME_PVC}-pv"
 WORKSPACE_PV_NAME="${NAMESPACE}-${EFFECTIVE_WORKSPACE_PVC}-pv"
@@ -287,8 +349,20 @@ if [[ -n "${NODE_NAME}" ]]; then
 fi
 
 SSH_CAPABILITIES=""
+SSH_CONTAINER_PORTS=""
 if [[ "${ENABLE_SSH}" == "true" ]]; then
     SSH_CAPABILITIES="            capabilities:"$'\n'"              add:"$'\n'"                - SYS_CHROOT"$'\n'"                - AUDIT_WRITE"$'\n'
+    SSH_CONTAINER_PORTS="          ports:"$'\n'"            - name: ssh"$'\n'"              containerPort: ${SSH_PORT}"$'\n'"              protocol: TCP"$'\n'
+fi
+
+SSH_LOAD_BALANCER_CLASS_BLOCK=""
+if [[ -n "${SSH_LOAD_BALANCER_CLASS}" ]]; then
+    SSH_LOAD_BALANCER_CLASS_BLOCK="  loadBalancerClass: $(yaml_double_quote "${SSH_LOAD_BALANCER_CLASS}")"$'\n'
+fi
+
+TAILSCALE_TAGS_ANNOTATION=""
+if [[ -n "${TAILSCALE_TAGS}" ]]; then
+    TAILSCALE_TAGS_ANNOTATION="    tailscale.com/tags: $(yaml_double_quote "${TAILSCALE_TAGS}")"$'\n'
 fi
 
 SSH_ENABLED_STR="false"
@@ -301,6 +375,14 @@ declare -A TOKENS=(
     [SOVERAIGN_NAMESPACE]="${NAMESPACE}"
     [SOVERAIGN_INSTANCE_NAME]="${INSTANCE_NAME}"
     [SOVERAIGN_CONFIGMAP_NAME]="${CONFIGMAP_NAME}"
+    [SOVERAIGN_SSH_SERVICE_NAME]="${SSH_SERVICE_NAME}"
+    [SOVERAIGN_SSH_SERVICE_TYPE]="${SSH_SERVICE_TYPE}"
+    [SOVERAIGN_SSH_SERVICE_PORT]="${EFFECTIVE_SSH_SERVICE_PORT}"
+    [SOVERAIGN_SSH_PORT]="${SSH_PORT}"
+    [SOVERAIGN_SSH_LOAD_BALANCER_CLASS]="${SSH_LOAD_BALANCER_CLASS_BLOCK}"
+    [SOVERAIGN_SSH_CONTAINER_PORTS]="${SSH_CONTAINER_PORTS}"
+    [SOVERAIGN_TAILSCALE_HOSTNAME_QUOTED]="$(yaml_double_quote "${EFFECTIVE_TAILSCALE_HOSTNAME}")"
+    [SOVERAIGN_TAILSCALE_TAGS_ANNOTATION]="${TAILSCALE_TAGS_ANNOTATION}"
     [SOVERAIGN_IMAGE_VERSION]="${IMAGE_VERSION}"
     [SOVERAIGN_TARGET_ARCH]="${TARGET_ARCH}"
     [SOVERAIGN_NODE_HOSTNAME_SELECTOR]="${NODE_HOSTNAME_SELECTOR}"
@@ -370,6 +452,12 @@ if [[ "${INCLUDE_LOCAL_STORAGE}" == "true" ]]; then
     MANIFESTS+=(local-storage.yml)
 fi
 MANIFESTS+=(soveraign.yml)
+if [[ "${INCLUDE_SSH_SERVICE}" == "true" ]]; then
+    MANIFESTS+=(ssh-service.yml)
+fi
+if [[ "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ]]; then
+    MANIFESTS+=(ssh-service-tailscale.yml)
+fi
 
 for m in "${MANIFESTS[@]}"; do
     render_template "${m}"

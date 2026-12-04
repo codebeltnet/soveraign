@@ -30,6 +30,16 @@ param(
     [string] $SshAuthorizedKeys = '',
     [string] $SshAuthorizedKeysFile = '',
 
+    [switch] $IncludeSshService,
+    [ValidateSet('ClusterIP', 'LoadBalancer', 'NodePort')]
+    [string] $SshServiceType = 'ClusterIP',
+    [int] $SshServicePort = 0,
+    [string] $SshLoadBalancerClass = '',
+
+    [switch] $IncludeTailscaleSshService,
+    [string] $TailscaleHostname = '',
+    [string] $TailscaleTags = '',
+
     [switch] $DisableCodebeltSkills,
     [int] $SkillsRefreshIntervalSeconds = 86400,
 
@@ -172,6 +182,9 @@ Assert-NoControlChars -Name 'AgentDisplayName' -Value $AgentDisplayName
 if (-not $AgentDisplayName.Trim()) { throw 'AgentDisplayName must not be empty.' }
 Assert-NoControlChars -Name 'GitUserName' -Value $GitUserName
 Assert-NoControlChars -Name 'GitUserEmail' -Value $GitUserEmail
+if (([bool]$GitUserName.Trim()) -xor ([bool]$GitUserEmail.Trim())) {
+    throw 'Both GitUserName and GitUserEmail must be specified together so Soveraign configures global Git identity and the git bot alias consistently.'
+}
 if ($GitUserEmail -and $GitUserEmail -notmatch '^[^@\s]+@[^@\s]+$') {
     throw "Invalid GitUserEmail '$GitUserEmail'."
 }
@@ -185,6 +198,34 @@ if ($SshPort -lt 1 -or $SshPort -gt 65535) {
 if ($SshListenAddress -cnotmatch '^[0-9A-Fa-f:.]+$') {
     throw "Invalid SshListenAddress '$SshListenAddress'. Expected an IPv4/IPv6 listen address (default 127.0.0.1)."
 }
+if ($IncludeSshService -and $IncludeTailscaleSshService) {
+    throw 'IncludeSshService and IncludeTailscaleSshService are mutually exclusive. Choose either the generic Kubernetes Service or the Tailscale Service.'
+}
+if (($IncludeSshService -or $IncludeTailscaleSshService) -and -not $EnableSsh) {
+    throw 'Rendering an SSH Kubernetes Service requires -EnableSsh.'
+}
+if (($IncludeSshService -or $IncludeTailscaleSshService) -and ($SshListenAddress -cmatch '^127\.' -or $SshListenAddress -ceq '::1')) {
+    throw "Kubernetes SSH Services route traffic to the Pod IP and cannot reach loopback '$SshListenAddress'. Pass an explicit network-accessible listener address such as -SshListenAddress 0.0.0.0."
+}
+$effectiveSshServicePort = if ($SshServicePort -eq 0) { $SshPort } else { $SshServicePort }
+if ($effectiveSshServicePort -lt 1 -or $effectiveSshServicePort -gt 65535) {
+    throw "Invalid SshServicePort '$effectiveSshServicePort'. Expected an integer between 1 and 65535."
+}
+if ($SshLoadBalancerClass) {
+    if (-not $IncludeSshService -or $SshServiceType -cne 'LoadBalancer') {
+        throw 'SshLoadBalancerClass is valid only with -IncludeSshService and -SshServiceType LoadBalancer.'
+    }
+    if ($SshLoadBalancerClass -cnotmatch '^[a-z0-9]([-a-z0-9./]{0,251}[a-z0-9])?$') {
+        throw "Invalid SshLoadBalancerClass '$SshLoadBalancerClass'."
+    }
+}
+$effectiveTailscaleHostname = if ($TailscaleHostname) { $TailscaleHostname } else { $InstanceName }
+if ($IncludeTailscaleSshService) {
+    Assert-Dns1123Label -Name 'TailscaleHostname' -Value $effectiveTailscaleHostname
+    if ($TailscaleTags -and $TailscaleTags -cnotmatch '^tag:[A-Za-z0-9-]+(,tag:[A-Za-z0-9-]+)*$') {
+        throw "Invalid TailscaleTags '$TailscaleTags'. Expected comma-separated Tailscale tags (for example tag:soveraign-ssh)."
+    }
+}
 $resolvedAuthorizedKeys = Resolve-AuthorizedKeys -Inline $SshAuthorizedKeys -FilePath $SshAuthorizedKeysFile
 
 if ($SkillsRefreshIntervalSeconds -lt 0) {
@@ -197,11 +238,15 @@ Assert-KubernetesQuantity -Name 'CpuLimit' -Value $CpuLimit
 Assert-KubernetesQuantity -Name 'MemoryLimit' -Value $MemoryLimit
 
 $configMapName = "$InstanceName-config"
+$sshServiceName = "$InstanceName-ssh"
 $effectiveHomePvc = if ($HomePvcName) { $HomePvcName } else { "$InstanceName-home" }
 $effectiveWorkspacePvc = if ($WorkspacePvcName) { $WorkspacePvcName } else { "$InstanceName-workspace" }
 Assert-Dns1123Label -Name 'ConfigMapName' -Value $configMapName
 Assert-Dns1123Label -Name 'HomePvcName' -Value $effectiveHomePvc
 Assert-Dns1123Label -Name 'WorkspacePvcName' -Value $effectiveWorkspacePvc
+if ($IncludeSshService -or $IncludeTailscaleSshService) {
+    Assert-Dns1123Label -Name 'SshServiceName' -Value $sshServiceName
+}
 
 $homePvName = "$Namespace-$effectiveHomePvc-pv"
 $workspacePvName = "$Namespace-$effectiveWorkspacePvc-pv"
@@ -244,10 +289,39 @@ else {
     ''
 }
 
+$sshContainerPortsBlock = if ($EnableSsh) {
+    "          ports:`n            - name: ssh`n              containerPort: $SshPort`n              protocol: TCP`n"
+}
+else {
+    ''
+}
+
+$sshLoadBalancerClassBlock = if ($SshLoadBalancerClass) {
+    "  loadBalancerClass: $(ConvertTo-YamlDoubleQuoted $SshLoadBalancerClass)`n"
+}
+else {
+    ''
+}
+
+$tailscaleTagsBlock = if ($TailscaleTags) {
+    "    tailscale.com/tags: $(ConvertTo-YamlDoubleQuoted $TailscaleTags)`n"
+}
+else {
+    ''
+}
+
 $tokens = @{
     SOVERAIGN_NAMESPACE                             = $Namespace
     SOVERAIGN_INSTANCE_NAME                         = $InstanceName
     SOVERAIGN_CONFIGMAP_NAME                        = $configMapName
+    SOVERAIGN_SSH_SERVICE_NAME                      = $sshServiceName
+    SOVERAIGN_SSH_SERVICE_TYPE                      = $SshServiceType
+    SOVERAIGN_SSH_SERVICE_PORT                      = $effectiveSshServicePort.ToString()
+    SOVERAIGN_SSH_PORT                              = $SshPort.ToString()
+    SOVERAIGN_SSH_LOAD_BALANCER_CLASS               = $sshLoadBalancerClassBlock
+    SOVERAIGN_SSH_CONTAINER_PORTS                   = $sshContainerPortsBlock
+    SOVERAIGN_TAILSCALE_HOSTNAME_QUOTED             = ConvertTo-YamlDoubleQuoted $effectiveTailscaleHostname
+    SOVERAIGN_TAILSCALE_TAGS_ANNOTATION             = $tailscaleTagsBlock
     SOVERAIGN_IMAGE_VERSION                         = $ImageVersion
     SOVERAIGN_TARGET_ARCH                           = $TargetArch
     SOVERAIGN_NODE_HOSTNAME_SELECTOR                = $nodeHostnameSelector
@@ -295,6 +369,12 @@ if ($IncludeLocalStorage) {
     $manifestsToRender.Add('local-storage.yml')
 }
 $manifestsToRender.Add('soveraign.yml')
+if ($IncludeSshService) {
+    $manifestsToRender.Add('ssh-service.yml')
+}
+if ($IncludeTailscaleSshService) {
+    $manifestsToRender.Add('ssh-service-tailscale.yml')
+}
 
 $renderedPaths = [System.Collections.Generic.List[string]]::new()
 foreach ($fileName in $manifestsToRender) {

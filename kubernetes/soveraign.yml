@@ -14,8 +14,10 @@
 # - Non-privileged container (privileged: false) with allowPrivilegeEscalation: true
 #   so the dedicated agent user (1000:1000) retains passwordless in-container sudo.
 #   SSH capabilities (SYS_CHROOT, AUDIT_WRITE) are added only when SSH is enabled.
-# - No Service, NodePort, Ingress, or LoadBalancer is created. Access the Pod via
-#   kubectl exec or operator-controlled loopback kubectl port-forward when SSH is enabled.
+# - No Service, NodePort, Ingress, or LoadBalancer is created by default. Access
+#   the Pod via kubectl exec, loopback kubectl port-forward, or an optional private
+#   Kubernetes Service (ssh-service.yml or ssh-service-tailscale.yml) when explicitly
+#   rendered with a network-accessible SSH listener address.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,7 +60,7 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{SOVERAIGN_CONFIGMAP_NAME}}
-          securityContext:
+{{SOVERAIGN_SSH_CONTAINER_PORTS}}          securityContext:
             privileged: false
             allowPrivilegeEscalation: true
             runAsUser: 1000
