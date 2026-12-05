@@ -50,17 +50,20 @@ Follow this path to go from a clean cluster to a running Soveraign instance pinn
    chmod +x ./soveraign-k8s/render-manifests.sh
    ```
 
-4. **[Workstation]** Render the manifests into a separate private directory, inspect them, and apply:
+4. **[Workstation]** Render the manifests into a separate private directory, inspect them, and apply. The target architecture is read from the selected node's `kubernetes.io/arch` label so `amd64` and `arm64` nodes both get a matching node selector:
 
    PowerShell 7:
 
    ```powershell
+   $nodeName = '<your-node-name>'
+   $targetArch = kubectl get node $nodeName -o jsonpath='{.metadata.labels.kubernetes\.io/arch}'   # amd64 or arm64
+
    ./soveraign-k8s/render-manifests.ps1 `
        -OutputDir ./rendered-colleague-01 `
        -Namespace soveraign `
        -InstanceName colleague-01 `
-       -TargetArch arm64 `
-       -NodeName <your-node-name> `
+       -TargetArch $targetArch `
+       -NodeName $nodeName `
        -AgentName colleague `
        -AgentDisplayName 'Digital Colleague' `
        -GitUserName 'Digital Colleague (Bot)' `
@@ -79,12 +82,15 @@ Follow this path to go from a clean cluster to a running Soveraign instance pinn
    Bash:
 
    ```bash
+   NODE_NAME='<your-node-name>'
+   TARGET_ARCH="$(kubectl get node "${NODE_NAME}" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}')"   # amd64 or arm64
+
    ./soveraign-k8s/render-manifests.sh \
        --output-dir ./rendered-colleague-01 \
        --namespace soveraign \
        --instance-name colleague-01 \
-       --target-arch arm64 \
-       --node-name <your-node-name> \
+       --target-arch "${TARGET_ARCH}" \
+       --node-name "${NODE_NAME}" \
        --agent-name colleague \
        --agent-display-name 'Digital Colleague' \
        --git-user-name 'Digital Colleague (Bot)' \
@@ -178,11 +184,11 @@ Infrastructure fields that cannot come from a ConfigMap (namespace, resource nam
 
 The render scripts:
 
-- Validate every parameter (DNS-1123 names, exact SemVer or digest image versions, valid `amd64`/`arm64` arch, valid Kubernetes quantities, valid SSH public keys).
-- Reject floating tags such as `latest`, malformed inputs, private SSH keys (`BEGIN ... PRIVATE KEY`), and any unresolved `{{...}}` placeholders.
+- Validate every parameter (DNS-1123 label names, DNS-1123 subdomain node and StorageClass names, exact SemVer 2.0.0 or digest image versions, valid `amd64`/`arm64` arch, Kubernetes quantities including decimal exponents such as `1e3`, IPv4/IPv6 address literals for the SSH listen address, valid SSH public keys).
+- Reject floating tags such as `latest`, malformed inputs, private SSH keys (`BEGIN ... PRIVATE KEY`), host data roots that resolve to the host root (`/`, `//`) or contain `.`/`..` segments, loopback listen addresses in any spelling when an SSH Service is requested, and any unresolved `{{...}}` placeholders.
 - Quote YAML string values safely to prevent YAML injection and preserve types.
 - Add `SYS_CHROOT` and `AUDIT_WRITE` capabilities **only** when `--enable-ssh` (`-EnableSsh`) is requested.
-- Write complete manifests into a separate output directory so you can inspect and version your private deployment outside this repository before running `kubectl apply`.
+- Write complete manifests into a separate output directory so you can inspect and version your private deployment outside this repository before running `kubectl apply`. When an output directory is reused, renderer-managed manifests that the current render does not produce (for example a previous `ssh-service.yml` or `local-storage.yml`) are removed so `kubectl apply -f <dir>` never picks up stale optional resources; unrelated files are left untouched. Removing a file does not delete the resource from the cluster: delete a previously applied optional resource explicitly with `kubectl delete`.
 
 ## 5. Kubernetes DNS Compatibility (`ndots: 1`)
 
@@ -413,11 +419,11 @@ Re-establish `kubectl port-forward` (if using loopback port-forward) or connect 
 Existing v0.1.0 persistent `/home/agent` and `/workspace` volumes are fully compatible with v0.1.1:
 
 1. Back up `/home/agent` and `/workspace` first (see below).
-2. Render the v0.1.1 manifests pointing to your **existing** namespace, instance name, and PVC names (`--home-pvc`, `--workspace-pvc`), omitting `--include-local-storage` if your PVs/PVCs already exist.
-3. Inspect the rendered YAML (`kubectl diff -f ./rendered-colleague-01`).
-4. Apply (`kubectl apply -f ./rendered-colleague-01`). Because `strategy.type: Recreate` is configured, Kubernetes stops the v0.1.0 Pod before starting the v0.1.1 Pod against the same PVCs.
+2. Render the v0.1.1 manifests into a **new** output directory (for example `./rendered-colleague-01-v0.1.1`) pointing to your **existing** namespace, instance name, and PVC names (`--home-pvc`, `--workspace-pvc`), omitting `--include-local-storage` if your PVs/PVCs already exist. Keep the previously rendered v0.1.0 directory unchanged for rollback.
+3. Inspect the rendered YAML (`kubectl diff -f ./rendered-colleague-01-v0.1.1`).
+4. Apply (`kubectl apply -f ./rendered-colleague-01-v0.1.1`). Because `strategy.type: Recreate` is configured, Kubernetes stops the v0.1.0 Pod before starting the v0.1.1 Pod against the same PVCs.
 5. Reconnect and verify existing runtimes, auth, GitHub credentials, SSH host keys, skills (`soveraign-sync-skills status`), and repositories are preserved without reauthentication.
-6. To roll back if needed: `kubectl -n soveraign rollout undo deployment/colleague-01` (or re-apply your previous pinned image version manifest).
+6. To roll back if needed, re-apply the previous release's ConfigMap and Deployment **together** from the retained v0.1.0 directory (or re-render them with the v0.1.0 release assets): `kubectl apply -f ./rendered-colleague-01-v0.1.0`. `kubectl apply -f <dir>` processes files in lexical order, so `configmap.yml` is updated before `soveraign.yml` replaces the Pod. Do not rely on `kubectl rollout undo` alone: it reverts only the Deployment's Pod template and leaves the v0.1.1 ConfigMap in place, so the old image would start with v0.1.1 environment settings. Delete any optional resources the v0.1.1 render added that the previous render does not contain (for example `kubectl -n soveraign delete service colleague-01-ssh`).
 
 ### Operator-Controlled Stop and Emergency Kill Switch
 

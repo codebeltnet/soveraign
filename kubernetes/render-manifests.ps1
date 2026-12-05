@@ -71,6 +71,48 @@ function Assert-Dns1123Label {
     }
 }
 
+function Assert-Dns1123Subdomain {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Value
+    )
+    $labels = $Value.Split('.')
+    $invalidLabels = @($labels | Where-Object { $_ -cnotmatch '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$' })
+    if ($Value.Length -gt 253 -or $invalidLabels.Count -gt 0) {
+        throw "Invalid $Name '$Value'. Must be a lowercase DNS-1123 subdomain (at most 253 chars of dot-separated DNS-1123 labels, each 1-63 chars of [a-z0-9-] starting and ending with alphanumeric)."
+    }
+}
+
+function Test-StrictIPv4Address {
+    param([AllowEmptyString()][string] $Value)
+    $octet = '(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    $Value -cmatch "^$octet\.$octet\.$octet\.$octet$"
+}
+
+function ConvertTo-ListenIPAddress {
+    # Parses an sshd ListenAddress strictly: dotted-quad IPv4 without leading zeros,
+    # or an IPv6 literal (optionally with an embedded dotted-quad IPv4 suffix).
+    # Host names, scope IDs, brackets, and shorthand IPv4 forms (127.1) are rejected.
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Value)
+    $parsed = $null
+    if ($Value.Contains(':')) {
+        if ($Value -cnotmatch '^[0-9A-Fa-f:.]+$') { return $null }
+        if ($Value.Contains('.') -and -not (Test-StrictIPv4Address $Value.Substring($Value.LastIndexOf(':') + 1))) { return $null }
+        if (-not [System.Net.IPAddress]::TryParse($Value, [ref]$parsed)) { return $null }
+        if ($parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { return $null }
+        return $parsed
+    }
+    if (-not (Test-StrictIPv4Address $Value)) { return $null }
+    [System.Net.IPAddress]::Parse($Value)
+}
+
+function Test-LoopbackIPAddress {
+    # 127.0.0.0/8, ::1 in any spelling, and IPv4-mapped IPv6 loopback (::ffff:127.x.y.z).
+    param([Parameter(Mandatory)][System.Net.IPAddress] $Address)
+    $candidate = if ($Address.IsIPv4MappedToIPv6) { $Address.MapToIPv4() } else { $Address }
+    [System.Net.IPAddress]::IsLoopback($candidate)
+}
+
 function Assert-NoControlChars {
     param(
         [Parameter(Mandatory)][string] $Name,
@@ -88,8 +130,10 @@ function Assert-KubernetesQuantity {
         [Parameter(Mandatory)][string] $Name,
         [Parameter(Mandatory)][AllowEmptyString()][string] $Value
     )
-    if ($Value -cnotmatch '^[0-9]+(\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$') {
-        throw "Invalid $Name '$Value'. Expected a positive Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi)."
+    # Kubernetes quantity grammar without a sign: <number><suffix>, where the suffix is a
+    # binary SI suffix, a decimal SI suffix, or a decimal exponent (e/E followed by a signed integer).
+    if ($Value -cnotmatch '^([0-9]+(\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E|[eE][-+]?[0-9]+)?$') {
+        throw "Invalid $Name '$Value'. Expected a non-negative Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi, 1e3)."
     }
 }
 
@@ -165,15 +209,15 @@ function Invoke-TemplateSubstitution {
 Assert-Dns1123Label -Name 'Namespace' -Value $Namespace
 Assert-Dns1123Label -Name 'InstanceName' -Value $InstanceName
 
-# Allow exact SemVer (with optional prerelease) or exact SemVer@sha256:...; never :latest
-if ($ImageVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:@sha256:[0-9a-f]{64})?$') {
+# Allow exact SemVer 2.0.0 (with optional prerelease) or exact SemVer@sha256:...; never :latest.
+# Prerelease identifiers must be non-empty, and numeric identifiers must not have leading zeros.
+$semVerPrereleaseIdentifier = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+if ($ImageVersion -cnotmatch "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-$semVerPrereleaseIdentifier(?:\.$semVerPrereleaseIdentifier)*)?(?:@sha256:[0-9a-f]{64})?$") {
     throw "Invalid ImageVersion '$ImageVersion'. Pin an exact semantic version (for example 0.1.1) or immutable digest; floating tags like latest are rejected."
 }
 
 if ($NodeName) {
-    if ($NodeName -cnotmatch '^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$') {
-        throw "Invalid NodeName '$NodeName'. Expected a valid Kubernetes node hostname (DNS-1123 subdomain)."
-    }
+    Assert-Dns1123Subdomain -Name 'NodeName' -Value $NodeName
 }
 
 Assert-NoControlChars -Name 'AgentName' -Value $AgentName
@@ -195,8 +239,9 @@ if ($TimeZone -cnotmatch '^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$') {
 if ($SshPort -lt 1 -or $SshPort -gt 65535) {
     throw "Invalid SshPort '$SshPort'. Expected an integer between 1 and 65535."
 }
-if ($SshListenAddress -cnotmatch '^[0-9A-Fa-f:.]+$') {
-    throw "Invalid SshListenAddress '$SshListenAddress'. Expected an IPv4/IPv6 listen address (default 127.0.0.1)."
+$sshListenIPAddress = ConvertTo-ListenIPAddress -Value $SshListenAddress
+if ($null -eq $sshListenIPAddress) {
+    throw "Invalid SshListenAddress '$SshListenAddress'. Expected an IPv4 or IPv6 address literal (default 127.0.0.1)."
 }
 if ($IncludeSshService -and $IncludeTailscaleSshService) {
     throw 'IncludeSshService and IncludeTailscaleSshService are mutually exclusive. Choose either the generic Kubernetes Service or the Tailscale Service.'
@@ -204,7 +249,7 @@ if ($IncludeSshService -and $IncludeTailscaleSshService) {
 if (($IncludeSshService -or $IncludeTailscaleSshService) -and -not $EnableSsh) {
     throw 'Rendering an SSH Kubernetes Service requires -EnableSsh.'
 }
-if (($IncludeSshService -or $IncludeTailscaleSshService) -and ($SshListenAddress -cmatch '^127\.' -or $SshListenAddress -ceq '::1')) {
+if (($IncludeSshService -or $IncludeTailscaleSshService) -and (Test-LoopbackIPAddress -Address $sshListenIPAddress)) {
     throw "Kubernetes SSH Services route traffic to the Pod IP and cannot reach loopback '$SshListenAddress'. Pass an explicit network-accessible listener address such as -SshListenAddress 0.0.0.0."
 }
 $effectiveSshServicePort = if ($SshServicePort -eq 0) { $SshPort } else { $SshServicePort }
@@ -259,11 +304,13 @@ if ($IncludeLocalStorage) {
     if (-not $HostDataRoot) {
         throw 'IncludeLocalStorage requires -HostDataRoot (an absolute Linux path such as /srv/soveraign/my-instance).'
     }
-    if ($HostDataRoot -cnotmatch '^/[A-Za-z0-9._/-]+$' -or $HostDataRoot -match '(^|/)\.\.(/|$)' -or $HostDataRoot -ceq '/') {
-        throw "Invalid HostDataRoot '$HostDataRoot'. Expected a clean absolute Linux directory path without '..'."
+    # Reject '.'/'..' segments and any value that is only slashes ('/', '//', '///'),
+    # which would otherwise normalize to the host root before /home and /workspace are appended.
+    if ($HostDataRoot -cnotmatch '^/[A-Za-z0-9._/-]+$' -or $HostDataRoot -match '(^|/)\.{1,2}(/|$)' -or -not $HostDataRoot.TrimEnd('/')) {
+        throw "Invalid HostDataRoot '$HostDataRoot'. Expected a clean absolute Linux directory path below the host root without '.' or '..' segments."
     }
     if ($StorageClassName) {
-        Assert-Dns1123Label -Name 'StorageClassName' -Value $StorageClassName
+        Assert-Dns1123Subdomain -Name 'StorageClassName' -Value $StorageClassName
     }
     Assert-KubernetesQuantity -Name 'HomeStorageSize' -Value $HomeStorageSize
     Assert-KubernetesQuantity -Name 'WorkspaceStorageSize' -Value $WorkspaceStorageSize
@@ -376,7 +423,13 @@ if ($IncludeTailscaleSshService) {
     $manifestsToRender.Add('ssh-service-tailscale.yml')
 }
 
-$renderedPaths = [System.Collections.Generic.List[string]]::new()
+# Every manifest file name this renderer can produce. Before writing, managed files that
+# this render does not produce are removed so a reused OutputDir never keeps stale optional
+# manifests (for example a previous SSH Service or local PVs) for kubectl apply -f to pick up.
+# Unrelated files in OutputDir are never touched.
+$managedManifestNames = @('configmap.yml', 'local-storage.yml', 'soveraign.yml', 'ssh-service.yml', 'ssh-service-tailscale.yml')
+
+$renderedContents = [ordered]@{}
 foreach ($fileName in $manifestsToRender) {
     $srcPath = Join-Path $resolvedSourceDir $fileName
     $rendered = Invoke-TemplateSubstitution -TemplatePath $srcPath -Tokens $tokens
@@ -389,8 +442,21 @@ foreach ($fileName in $manifestsToRender) {
             "`${1}$ImageVersion"
         )
     }
+    $renderedContents[$fileName] = $rendered
+}
+
+foreach ($staleName in $managedManifestNames) {
+    $stalePath = Join-Path $fullOutputDir $staleName
+    if (-not $renderedContents.Contains($staleName) -and (Test-Path -LiteralPath $stalePath -PathType Leaf)) {
+        Remove-Item -LiteralPath $stalePath -Force
+        Write-Host "Removed stale managed manifest '$stalePath' not produced by this render."
+    }
+}
+
+$renderedPaths = [System.Collections.Generic.List[string]]::new()
+foreach ($fileName in $renderedContents.Keys) {
     $dstPath = Join-Path $fullOutputDir $fileName
-    [System.IO.File]::WriteAllText($dstPath, $rendered, $utf8NoBom)
+    [System.IO.File]::WriteAllText($dstPath, $renderedContents[$fileName], $utf8NoBom)
     $renderedPaths.Add($dstPath)
 }
 

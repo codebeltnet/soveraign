@@ -407,12 +407,111 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys 'not-a-valid-key' } | Should -Throw '*Invalid SSH public key*'
         { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -HostDataRoot '/srv/soveraign/a' } | Should -Throw '*requires -NodeName*'
         { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/../etc' } | Should -Throw '*Invalid HostDataRoot*'
+        foreach ($root in '/', '//', '///', '/.', '/./', '/srv/./x') {
+            { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot $root } | Should -Throw '*Invalid HostDataRoot*' -Because $root
+        }
+        foreach ($address in '999.999.999.999', '256.1.1.1', '01.2.3.4', '127.1', '1.2.3', 'abc', '1::2::3', '12345::', ':1', '1:2:3:4:5:6:7:8:9', '::ffff:01.2.3.4') {
+            { & $script:RenderPs1 -OutputDir $badOut -SshListenAddress $address } | Should -Throw '*Invalid SshListenAddress*' -Because $address
+        }
+        foreach ($address in '127.5.5.5', '0:0:0:0:0:0:0:1', '0000::0001', '::ffff:127.0.0.1', '::ffff:7f00:1') {
+            { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService -SshListenAddress $address } | Should -Throw '*cannot reach loopback*' -Because $address
+        }
+        foreach ($quantity in '1e', 'e3', '-1', '1x', '1KiB', '1.5.5') {
+            { & $script:RenderPs1 -OutputDir $badOut -CpuLimit $quantity } | Should -Throw '*Invalid CpuLimit*' -Because $quantity
+        }
+        foreach ($version in '0.1.1-01', '0.1.1-alpha.', '0.1.1-.a', '0.1.1-', '0.1.1-a..b') {
+            { & $script:RenderPs1 -OutputDir $badOut -ImageVersion $version } | Should -Throw '*exact semantic version*' -Because $version
+        }
+        foreach ($class in '.a', 'a.', 'a..b', 'A.b', 'a.-b', "$('a' * 64).b") {
+            { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/a' -StorageClassName $class } | Should -Throw '*DNS-1123 subdomain*' -Because $class
+        }
+        { & $script:RenderPs1 -OutputDir $badOut -NodeName 'a..b' } | Should -Throw '*DNS-1123 subdomain*'
         { & $script:RenderPs1 -OutputDir $script:K8sDir } | Should -Throw '*separate from SourceDir*'
 
         $tamperedSrc = Join-Path $TestDrive 'k8s-tampered-src'
         Copy-Item -LiteralPath $script:K8sDir -Destination $tamperedSrc -Recurse
         Add-Content -LiteralPath (Join-Path $tamperedSrc 'configmap.yml') -Value '  EXTRA: {{UNKNOWN_TOKEN}}'
         { & $script:RenderPs1 -SourceDir $tamperedSrc -OutputDir (Join-Path $TestDrive 'k8s-tampered-out') } | Should -Throw '*Unresolved placeholder*UNKNOWN_TOKEN*'
+    }
+
+    It 'accepts IPv6 listen addresses, exponent quantities, SemVer prereleases, dotted StorageClass names, and normalizes HostDataRoot' {
+        $outDir = Join-Path $TestDrive 'k8s-valid-forms'
+        & $script:RenderPs1 `
+            -OutputDir $outDir `
+            -ImageVersion '0.1.1-rc.1' `
+            -SshListenAddress '::' `
+            -CpuLimit '1.5e3' `
+            -MemoryLimit '1e9' `
+            -IncludeLocalStorage `
+            -NodeName 'worker-01.example.internal' `
+            -HostDataRoot '/srv/soveraign/a//' `
+            -StorageClassName 'nfs.csi.k8s.io'
+
+        $cm = Get-Content -LiteralPath (Join-Path $outDir 'configmap.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $outDir 'soveraign.yml') -Raw
+        $ls = Get-Content -LiteralPath (Join-Path $outDir 'local-storage.yml') -Raw
+        $cm | Should -Match 'SOVERAIGN_SSH_LISTEN_ADDRESS:\s*"::"'
+        $dep | Should -Match 'image:\s*docker\.io/codebeltnet/soveraign:0\.1\.1-rc\.1'
+        $ls | Should -Match 'storageClassName:\s*"nfs\.csi\.k8s\.io"'
+        $ls | Should -Match 'path:\s*"/srv/soveraign/a/home"'
+
+        foreach ($address in '0.0.0.0', '::', '::2', '::ffff:10.0.0.1', '2001:db8::1', '1::1.2.3.4') {
+            & $script:RenderPs1 -OutputDir (Join-Path $TestDrive 'k8s-valid-listen') -EnableSsh -IncludeSshService -SshListenAddress $address | Out-Null
+        }
+    }
+
+    It 'removes only stale renderer-managed manifests from a reused OutputDir and leaves unrelated files intact' {
+        $outDir = Join-Path $TestDrive 'k8s-reused'
+        $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -SshAuthorizedKeys $pubKey -IncludeSshService -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/a'
+        Set-Content -LiteralPath (Join-Path $outDir 'ssh-service-tailscale.yml') -Value 'stale'
+        Set-Content -LiteralPath (Join-Path $outDir 'operator-notes.txt') -Value 'keep'
+
+        # A failed render must not remove anything.
+        { & $script:RenderPs1 -OutputDir $outDir -ImageVersion '0.1.1-01' } | Should -Throw '*exact semantic version*'
+        Test-Path -LiteralPath (Join-Path $outDir 'ssh-service.yml') | Should -BeTrue
+
+        & $script:RenderPs1 -OutputDir $outDir
+        @(Get-ChildItem -LiteralPath $outDir -File | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+    }
+
+    It 'keeps the Bash renderer behaviourally equivalent to the PowerShell renderer' -Skip:(-not ($IsLinux -or $IsMacOS)) {
+        $renderSh = Join-Path $script:K8sDir 'render-manifests.sh'
+        $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
+
+        $shOut = Join-Path $TestDrive 'parity-sh'
+        $psOut = Join-Path $TestDrive 'parity-ps'
+        & bash $renderSh --output-dir $shOut --enable-ssh --ssh-authorized-keys $pubKey --ssh-listen-address '::' --include-tailscale-ssh-service `
+            --include-local-storage --node-name 'n1.example.com' --host-data-root '/srv/a//' --storage-class 'nfs.csi.k8s.io' --cpu-limit '1.5e3' --image-version '0.1.1-rc.1' | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        & $script:RenderPs1 -OutputDir $psOut -EnableSsh -SshAuthorizedKeys $pubKey -SshListenAddress '::' -IncludeTailscaleSshService `
+            -IncludeLocalStorage -NodeName 'n1.example.com' -HostDataRoot '/srv/a//' -StorageClassName 'nfs.csi.k8s.io' -CpuLimit '1.5e3' -ImageVersion '0.1.1-rc.1' | Out-Null
+        foreach ($name in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'ssh-service-tailscale.yml') {
+            (Get-Content -LiteralPath (Join-Path $shOut $name) -Raw) | Should -BeExactly (Get-Content -LiteralPath (Join-Path $psOut $name) -Raw) -Because $name
+        }
+
+        # Stale managed manifests are removed from a reused output directory; unrelated files are kept.
+        Set-Content -LiteralPath (Join-Path $shOut 'operator-notes.txt') -Value 'keep'
+        & bash $renderSh --output-dir $shOut | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        @(Get-ChildItem -LiteralPath $shOut -File | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+
+        $rejected = @(
+            @('--ssh-listen-address', '999.999.999.999'),
+            @('--ssh-listen-address', '127.1'),
+            @('--ssh-listen-address', '1::2::3'),
+            @('--enable-ssh', '--include-ssh-service', '--ssh-listen-address', '0:0:0:0:0:0:0:1'),
+            @('--enable-ssh', '--include-ssh-service', '--ssh-listen-address', '::ffff:127.0.0.1'),
+            @('--include-local-storage', '--node-name', 'n1', '--host-data-root', '//'),
+            @('--include-local-storage', '--node-name', 'n1', '--host-data-root', '/srv/a', '--storage-class', 'a..b'),
+            @('--cpu-limit', '1e'),
+            @('--image-version', '0.1.1-01'),
+            @('--image-version', '0.1.1-alpha.')
+        )
+        foreach ($arguments in $rejected) {
+            & bash $renderSh --output-dir (Join-Path $TestDrive 'parity-bad') @arguments 2>$null | Out-Null
+            $LASTEXITCODE | Should -Not -Be 0 -Because ($arguments -join ' ')
+        }
     }
 
     It 'documents all five remote connectivity patterns and replacement session boundaries in docs/remote-connectivity.md' {
