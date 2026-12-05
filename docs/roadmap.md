@@ -13,7 +13,7 @@ Soveraign evolves strictly from demonstrated operational experience:
 
 ## 2. Native Windows Strategy (Future Scope)
 
-Native Windows development is part of Soveraign's long-term vision but is intentionally outside v0.1.0:
+Native Windows development is part of Soveraign's long-term vision but is intentionally outside the v0.1.x pilot:
 
 - **Dedicated Windows Virtual Machine:** Run each Windows agent instance inside a dedicated Windows VM rather than sharing the operator's workstation.
 - **Independent OS account:** Provision a dedicated Windows user account for the agent.

@@ -9,7 +9,7 @@ The desired daily workflow is a **single, stable private SSH endpoint** configur
 Every remote connectivity pattern below preserves the same Soveraign operating contract:
 
 - **Disabled by default:** OpenSSH Server (`sshd`) runs only when `SOVERAIGN_SSH_ENABLED="true"`.
-- **Loopback-only secure default:** `SOVERAIGN_SSH_LISTEN_ADDRESS` defaults to `127.0.0.1` inside the container, and `SOVERAIGN_SSH_BIND_ADDRESS` defaults to `127.0.0.1` on the Docker host. Network-accessible binding is always an explicit operator choice.
+- **Loopback-only secure default:** `SOVERAIGN_SSH_LISTEN_ADDRESS` defaults to `127.0.0.1` inside the container (base image, `docker/compose.yaml`, and Kubernetes manifests), and `SOVERAIGN_SSH_BIND_ADDRESS` defaults to `127.0.0.1` on the Docker host. The Compose SSH override (`compose.ssh.yml`) sets the in-container listener to `0.0.0.0` so Docker's port mapping can reach `sshd` over the container bridge, while host exposure stays governed by the loopback `SOVERAIGN_SSH_BIND_ADDRESS` default. Network-accessible host or Service binding is always an explicit operator choice.
 - **Public-key authentication only:** `PermitRootLogin no`, `AllowUsers agent`, `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `AuthenticationMethods publickey`, and `StrictModes yes`.
 - **Persistent instance host identity:** Host keys live in `/home/agent/.config/soveraign/ssh/host_keys` (`0600 root:root` private keys, `0644` public keys) on persistent storage, so `known_hosts` verification remains stable across Pod and container replacements.
 - **VPN software stays outside the image:** Tailscale, WireGuard, IPsec, and other networking tools belong in your cluster or host infrastructure, never inside the Soveraign OCI image.
@@ -37,7 +37,7 @@ Every remote connectivity pattern below preserves the same Soveraign operating c
    ```
 3. Connect to `127.0.0.1:2222` as user `agent`.
 
-Use this path whenever diagnosing Service routing, VPN issues, or firewall rules: if `kubectl port-forward` succeeds while a Service endpoint fails, `sshd` and SSH authentication inside the Pod are healthy and the issue is strictly in cluster/network routing.
+Use this path whenever diagnosing Service routing, VPN issues, or firewall rules: if `kubectl port-forward` succeeds while a Service endpoint fails, `sshd` inside the Pod is reachable and the issue is most likely in cluster/network routing. A successful port-forward proves reachability, not authentication: test authentication separately by connecting with `ssh -p 2222 agent@127.0.0.1` through the tunnel.
 
 ---
 
@@ -121,7 +121,10 @@ SOVERAIGN_SSH_PORT=2222
 Start with `compose.ssh.yml`:
 
 ```bash
+# From GitHub Release assets:
 docker compose -f compose.yml -f compose.ssh.yml --env-file .env up -d
+# From a repository checkout:
+docker compose -f docker/compose.yaml -f examples/compose.ssh.yml --env-file .env up -d
 ```
 
 The SSH port is reachable exclusively over the WireGuard interface (`10.8.0.10:2222`) and is not bound to public NICs.
@@ -244,7 +247,7 @@ Host colleague-01
    ```
 2. **Non-interactive command & full Soveraign `PATH`/environment:**
    ```bash
-   ssh colleague-01 'whoami && hostname && uname -m && dotnet --list-sdks && pwsh -NoProfile -Command \$PSVersionTable.PSVersion.ToString()'
+   ssh colleague-01 'whoami && hostname && uname -m && dotnet --list-sdks && pwsh -NoProfile -Command "\$PSVersionTable.PSVersion.ToString()"'
    ```
 3. **Interactive PTY terminal:**
    ```bash
