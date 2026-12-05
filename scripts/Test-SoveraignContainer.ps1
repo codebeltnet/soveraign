@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -34,6 +34,7 @@ $restoreWorkVol = "soveraign-smoke-rst-work-$runId"
 $gitTestVol = "soveraign-smoke-git-$runId"
 $c1 = "soveraign-smoke-1-$runId"
 $c2 = "soveraign-smoke-2-$runId"
+$cNetProbe = "soveraign-smoke-netprobe-$runId"
 $cSsh1 = "soveraign-smoke-ssh1-$runId"
 $cSsh2 = "soveraign-smoke-ssh2-$runId"
 $cSshNet1 = "soveraign-smoke-sshnet1-$runId"
@@ -45,6 +46,8 @@ $cRestore = "soveraign-smoke-rst-$runId"
 $cRootMount = "soveraign-smoke-rootmnt-$runId"
 $composeEnvFile = Join-Path ([System.IO.Path]::GetTempPath()) "soveraign-smoke-compose-$runId.env"
 $composeInstance = "soveraign-cmp-$runId"
+$composeSshKeyFile = Join-Path ([System.IO.Path]::GetTempPath()) "soveraign-smoke-compose-$runId.key"
+$composeKnownHostsFile = Join-Path ([System.IO.Path]::GetTempPath()) "soveraign-smoke-compose-$runId.known_hosts"
 
 function Invoke-CheckedDocker {
     param([Parameter(Mandatory)][string[]] $Args)
@@ -709,16 +712,63 @@ echo RECONCILE_OK
     )
     $null = Invoke-CheckedDocker @('rm', '-f', $c1)
 
+    # Request-observing loopback endpoint: the replacement container shares this probe's network
+    # namespace, so every TCP connection attempt to the configured skills repository is recorded.
+    $netProbeListener = @'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 18443))
+s.listen(16)
+open("/tmp/netprobe-ready", "w").close()
+while True:
+    conn, _ = s.accept()
+    with open("/tmp/netprobe-hits.log", "a") as f:
+        f.write("hit\n")
+    conn.close()
+'@ -replace "`r", ''
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cNetProbe,
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        $ImageTag, 'python3', '-c', $netProbeListener
+    )
+    $netProbeReady = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        $probe = & docker exec $cNetProbe bash -lc 'test -f /tmp/netprobe-ready && echo READY' 2>$null
+        if (($probe -join "`n") -match 'READY') { $netProbeReady = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    Assert-Condition $netProbeReady 'Request-observing loopback skills endpoint is listening for the replacement container'
+
     $null = Invoke-CheckedDocker @(
         'run', '-d',
         '--name', $c2,
+        '--network', "container:$cNetProbe",
         '-e', 'SOVERAIGN_AGENT_NAME=smoke-agent-v2',
-        '-e', 'SOVERAIGN_SKILLS_REPO=https://127.0.0.1:1/unreachable-on-ordinary-startup.git',
+        '-e', 'SOVERAIGN_SKILLS_REPO=http://127.0.0.1:18443/observed-on-ordinary-startup.git',
         '-v', "${homeVol}:/home/agent",
         '-v', "${workVol}:/workspace",
         $ImageTag
     )
-    Start-Sleep -Seconds 3
+
+    # Ready once the entrypoint applied the replacement identity and exec'd the default long-running command.
+    $c2Ready = $false
+    for ($i = 0; $i -lt 45; $i++) {
+        $probe = & docker exec $c2 bash -lc 'grep -q "smoke-agent-v2" "$HOME/.config/soveraign/identity.env" && ! grep -qx "soveraign-entry" /proc/[0-9]*/comm 2>/dev/null && grep -qx "sleep" /proc/[0-9]*/comm 2>/dev/null && echo READY' 2>$null
+        if (($probe -join "`n") -match 'READY') { $c2Ready = $true; break }
+        Start-Sleep -Seconds 2
+    }
+    Assert-Condition $c2Ready 'Replacement container completed entrypoint startup on existing persistent volumes'
+
+    $startupHits = (Invoke-CheckedDocker @('exec', $cNetProbe, 'bash', '-lc', 'test ! -e /tmp/netprobe-hits.log || wc -l < /tmp/netprobe-hits.log')) -join ''
+    if ([string]::IsNullOrWhiteSpace($startupHits)) { $startupHits = '0' }
+    Assert-Condition ($startupHits.Trim() -ceq '0') "Ordinary replacement startup with valid installed skills made zero connections to the configured skills repository (observed $($startupHits.Trim()))"
+
+    # Positive control: the probe observes connections originating from the replacement container.
+    $null = & docker exec $c2 bash -lc 'timeout 15 git ls-remote http://127.0.0.1:18443/observed-on-ordinary-startup.git' 2>&1
+    $controlHits = (Invoke-CheckedDocker @('exec', $cNetProbe, 'bash', '-lc', 'test ! -e /tmp/netprobe-hits.log || wc -l < /tmp/netprobe-hits.log')) -join ''
+    Assert-Condition ((-not [string]::IsNullOrWhiteSpace($controlHits)) -and [int]$controlHits.Trim() -ge 1) 'Network probe positive control records explicit connections from the replacement container'
 
     $persistScript = @'
 set -e
@@ -834,10 +884,45 @@ test "$(jq -r '.lastStatus' "$MOCK_HOME/.config/soveraign/skills-state.json")" =
 test "$(jq -r '.commit' "$MOCK_HOME/.config/soveraign/skills-state.json")" = "$SHA_V2"
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
+# 6. Stale automatic refresh defers while a supported AI runtime process is active
+printf '# Agent Smith v3\n' >> "$UPSTREAM/skills/agent-smith/SKILL.md"
+git -C "$UPSTREAM" add -A
+git -C "$UPSTREAM" commit -m "v3" >/dev/null
+SHA_V3="$(git -C "$UPSTREAM" rev-parse HEAD)"
+STATE_JSON="$MOCK_HOME/.config/soveraign/skills-state.json"
+jq '.lastCheckedEpoch = 0 | .lastAttemptedEpoch = 0' "$STATE_JSON" > "$STATE_JSON.tmp" && mv "$STATE_JSON.tmp" "$STATE_JSON"
+RUNTIME_BIN_DIR="$WORK_TMP/runtime-bin"
+mkdir -p "$RUNTIME_BIN_DIR"
+cp "$(command -v bash)" "$RUNTIME_BIN_DIR/claude"
+"$RUNTIME_BIN_DIR/claude" -c 'sleep 300; :' &
+RUNTIME_PID=$!
+trap 'kill "$RUNTIME_PID" 2>/dev/null || true; rm -rf "$WORK_TMP"' EXIT
+for _ in $(seq 1 50); do
+    [ "$(cat "/proc/$RUNTIME_PID/comm" 2>/dev/null)" = "claude" ] && break
+    sleep 0.1
+done
+test "$(cat "/proc/$RUNTIME_PID/comm")" = "claude"
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS=60 soveraign-sync-skills sync --if-stale >/dev/null
+test "$(jq -r '.lastStatus' "$STATE_JSON")" = "deferred-active-runtime"
+test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V2"
+if grep -Fq '# Agent Smith v3' "$MOCK_HOME/.agents/skills/agent-smith/SKILL.md"; then
+    echo "UNEXPECTED_REFRESH_DURING_ACTIVE_RUNTIME" >&2
+    exit 1
+fi
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
+# 7. Once the runtime exits, the same stale automatic refresh proceeds
+kill "$RUNTIME_PID"
+wait "$RUNTIME_PID" 2>/dev/null || true
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS=60 soveraign-sync-skills sync --if-stale >/dev/null
+test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V3"
+grep -Fq '# Agent Smith v3' "$MOCK_HOME/.agents/skills/agent-smith/SKILL.md"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
 echo "SKILLS_LIFECYCLE_OK"
 '@
     $skillsLifeOut = (Invoke-ContainerBash -ContainerName $c2 -Script $skillsLifecycleScript) -join "`n"
-    Assert-Condition ($skillsLifeOut -match 'SKILLS_LIFECYCLE_OK') 'Codebelt skills lifecycle verified: opt-out, initial sync, hidden files, runtime reconciliation, upstream updates, new-skill discovery, deprecation pruning, failure preservation, and custom skill safety'
+    Assert-Condition ($skillsLifeOut -match 'SKILLS_LIFECYCLE_OK') 'Codebelt skills lifecycle verified: opt-out, initial sync, hidden files, runtime reconciliation, upstream updates, new-skill discovery, deprecation pruning, failure preservation, active-runtime deferral of stale automatic refresh, and custom skill safety'
 
     # 14c. Git clone and git worktree under /workspace/<org>/<repo>
     $worktreeScript = @'
@@ -1304,6 +1389,28 @@ echo RESTORED_OK
     Assert-Condition ($cmpVols -match "(?m)^${composeInstance}_soveraign_home$" -and $cmpVols -match "(?m)^${composeInstance}_soveraign_workspace$") 'Docker Compose created instance-scoped named volumes for Linux-native filesystem semantics'
 
     $cmpFp1 = ((Invoke-CheckedDocker @('exec', $composeInstance, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+
+    # Authenticate against the published host endpoint with the generated key, pinning the persisted host key
+    $sshClient = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    Assert-Condition ($null -ne $sshClient) 'OpenSSH client is available on the test host for the Compose SSH endpoint check'
+    $cmpHostPub = ((Invoke-CheckedDocker @('exec', $composeInstance, 'cat', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    $cmpHostPubParts = $cmpHostPub -split '\s+'
+    Set-Content -LiteralPath $composeKnownHostsFile -Value "[127.0.0.1]:$composePort $($cmpHostPubParts[0]) $($cmpHostPubParts[1])" -Encoding ascii
+    [System.IO.File]::WriteAllBytes($composeSshKeyFile, [System.Convert]::FromBase64String($priv1B64))
+    if ($IsWindows) {
+        # Windows OpenSSH rejects private keys readable by other principals; restrict the ACL to the current user.
+        & icacls $composeSshKeyFile /inheritance:r /grant:r "$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name):(R,W)" | Out-Null
+        Assert-Condition ($LASTEXITCODE -eq 0) 'Compose SSH test key ACL restricted to the current user'
+    } else {
+        [System.IO.File]::SetUnixFileMode($composeSshKeyFile, [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite)
+    }
+    $cmpSshOut = & $sshClient.Source -i $composeSshKeyFile -p $composePort `
+        -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 `
+        -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$composeKnownHostsFile" `
+        agent@127.0.0.1 'echo CMP_SSH_USER=$(whoami) CMP_SSH_AGENT=$SOVERAIGN_AGENT_NAME' 2>&1
+    $cmpSshExit = $LASTEXITCODE
+    $cmpSshText = $cmpSshOut -join "`n"
+    Assert-Condition ($cmpSshExit -eq 0 -and $cmpSshText -match 'CMP_SSH_USER=agent CMP_SSH_AGENT=compose-agent') "Docker Compose published SSH endpoint 127.0.0.1:$composePort authenticates the generated key and executes commands as agent (exit $cmpSshExit): $cmpSshText"
     $cmpCheck1 = (Invoke-CheckedDocker @('exec', $composeInstance, 'bash', '-lc', 'set -euo pipefail; echo "compose-marker" > /workspace/compose-marker.txt; git init /tmp/cmp-repo >/dev/null; echo x > /tmp/cmp-repo/a.txt; git -C /tmp/cmp-repo add a.txt; git -C /tmp/cmp-repo bot commit -m "✨ compose bot commit" >/dev/null; test "$(git -C /tmp/cmp-repo log -1 --format="%an <%ae>")" = "Compose Agent (Bot) <compose-agent@example.invalid>"; rm -rf /tmp/cmp-repo; echo CMP_OK')) -join "`n"
     Assert-Condition ($cmpCheck1 -match 'CMP_OK') 'Docker Compose deployment supports declarative Git identity and git bot commit out of the box'
 
@@ -1336,7 +1443,9 @@ finally {
         & docker compose -f $composeFile -f $composeSshFile --env-file $composeEnvFile down --volumes 2>$null | Out-Null
         Remove-Item -LiteralPath $composeEnvFile -Force -ErrorAction SilentlyContinue
     }
+    Remove-Item -LiteralPath $composeSshKeyFile, $composeKnownHostsFile -Force -ErrorAction SilentlyContinue
     & docker rm -f $c1 $c2 $cSsh1 $cSsh2 $cSshNet1 $cSshNet2 $cSshLegacy $cSshBad $cUpgrade $cRestore $cRootMount 2>$null | Out-Null
+    & docker rm -f $cNetProbe 2>$null | Out-Null
     & docker network rm $sshNetName 2>$null | Out-Null
     & docker volume rm -f $homeVol $workVol $sshHomeVol $sshWorkVol $sshNetHomeVol $sshNetWorkVol $legacyHomeVol $upgradeHomeVol $upgradeWorkVol $restoreHomeVol $restoreWorkVol $gitTestVol 2>$null | Out-Null
 }
