@@ -1398,9 +1398,15 @@ echo RESTORED_OK
     Set-Content -LiteralPath $composeKnownHostsFile -Value "[127.0.0.1]:$composePort $($cmpHostPubParts[0]) $($cmpHostPubParts[1])" -Encoding ascii
     [System.IO.File]::WriteAllBytes($composeSshKeyFile, [System.Convert]::FromBase64String($priv1B64))
     if ($IsWindows) {
-        # Windows OpenSSH rejects private keys readable by other principals; restrict the ACL to the current user.
-        & icacls $composeSshKeyFile /inheritance:r /grant:r "$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name):(R,W)" | Out-Null
-        Assert-Condition ($LASTEXITCODE -eq 0) 'Compose SSH test key ACL restricted to the current user'
+        # Windows OpenSSH rejects private keys accessible by any other principal; replace the whole ACL
+        # (inherited and explicit entries) with a single rule for the current user.
+        $keyAcl = [System.Security.AccessControl.FileSecurity]::new()
+        $keyAcl.SetAccessRuleProtection($true, $false)
+        $keyAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [System.Security.AccessControl.FileSystemRights]::Read -bor [System.Security.AccessControl.FileSystemRights]::Write,
+            [System.Security.AccessControl.AccessControlType]::Allow))
+        [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.FileInfo]::new($composeSshKeyFile), $keyAcl)
     } else {
         [System.IO.File]::SetUnixFileMode($composeSshKeyFile, [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite)
     }
