@@ -255,7 +255,19 @@ RUN set -eux; \
         'export PATH="${HOME}/.local/bin:${HOME}/.local/npm-global/bin:${HOME}/.dotnet/tools:${HOME}/.local/share/go/bin:/usr/local/go/bin:/usr/share/dotnet:${PATH}"' \
         'if [ -f "${HOME}/.config/soveraign/identity.env" ]; then set -a; . "${HOME}/.config/soveraign/identity.env"; set +a; fi' \
         > /etc/profile.d/soveraign.sh; \
-    chmod 0644 /etc/environment /etc/profile.d/soveraign.sh
+    printf '%s\n' \
+        '' \
+        '# Soveraign: non-blocking Codebelt Agentic skills refresh for every interactive shell,' \
+        '# independent of (possibly pre-existing) user ~/.bashrc files. Opt-out, interval' \
+        '# validation, and staleness gating are owned by soveraign-sync-skills itself.' \
+        'case $- in *i*)' \
+        '    if [ "$(id -u)" -ne 0 ] && [ -f "${HOME}/.config/soveraign/skills-state.json" ] && command -v soveraign-sync-skills >/dev/null 2>&1; then' \
+        '        ( soveraign-sync-skills sync --if-stale --non-blocking >>"${HOME}/.config/soveraign/skills-refresh.log" 2>&1 & )' \
+        '    fi' \
+        '    ;;' \
+        'esac' \
+        >> /etc/bash.bashrc; \
+    chmod 0644 /etc/environment /etc/profile.d/soveraign.sh /etc/bash.bashrc
 
 ENV HOME=/home/${AGENT_USER} \
     USER=${AGENT_USER} \

@@ -438,7 +438,10 @@ reconcile_codebelt_skills() {
         0|false|FALSE|no|NO|off|OFF) return 0 ;;
     esac
 
-    if [[ ! -f "${HOME}/.config/soveraign/skills-state.json" ]]; then
+    # A failed initial sync still records a state file (with an empty catalogue), so
+    # judge provisioning by the recorded contents rather than by file existence.
+    local state_file="${HOME}/.config/soveraign/skills-state.json"
+    if ! jq -e '(.commit // "" | test("^[0-9a-f]{40}$")) and ((.managedSkills // {}) | type == "object" and length > 0)' "${state_file}" >/dev/null 2>&1; then
         if ! soveraign-sync-skills sync --initial --non-blocking; then
             echo "WARNING: Initial Codebelt Agentic skills provisioning did not complete; run 'soveraign-sync-skills sync' when network access is available." >&2
         fi
@@ -446,13 +449,13 @@ reconcile_codebelt_skills() {
     fi
 
     if [[ "${mode}" == "update" ]]; then
+        # The stale-gated refresh may return early without touching links, so always
+        # reconcile offline afterwards to link skills into newly installed runtimes.
         if ! soveraign-sync-skills sync --if-stale --non-blocking; then
             echo "WARNING: Codebelt Agentic skills refresh failed; preserving existing installation and reconciling offline." >&2
-            soveraign-sync-skills reconcile || true
         fi
-    else
-        soveraign-sync-skills reconcile || true
     fi
+    soveraign-sync-skills reconcile || true
 }
 
 install_npm_runtime() {

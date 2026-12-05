@@ -84,7 +84,7 @@ Soveraign and [Codebelt Agentic](https://github.com/codebeltnet/agentic) maintai
 - **Soveraign owns:** Persistent synth identity (`entrypoint.sh`), native runtime attribution settings, global attribution instructions, post-deployment runtime provisioning (`soveraign-install-runtime`), and deterministic Codebelt Agentic skills provisioning, reconciliation, and bounded refresh (`soveraign-sync-skills`). Operators can opt out at any time via `SOVERAIGN_CODEBELT_SKILLS_ENABLED=false`, and Soveraign remains fully operational without Codebelt Agentic.
 - **Codebelt Agentic owns:** The authoritative maintained skill catalogue (`agent-smith`, `git-visual-commits`, `validate-commit-trailers.ps1`, `git-remote-release`, and complementary skills), excluding deprecated skills such as `skill-creator-agnostic`.
 
-`soveraign-sync-skills` installs maintained skills globally via the official `skills` CLI into persistent `/home/agent/.agents/skills`, verifies complete directory trees (including `references/`, `scripts/`, `assets/`, and hidden dot-prefixed files) by SHA-256, and reconciles per-skill symlinks into each installed runtime's verified native global skill path:
+`soveraign-sync-skills` installs maintained skills globally via the official `skills` CLI into persistent `/home/agent/.agents/skills`, verifies complete directory trees (including `references/`, `scripts/`, `assets/`, any `bin/` or `obj/` subtrees, and hidden dot-prefixed files) by SHA-256, commits the verified catalogue as one unit (rolling back to the last known-good installation if any step fails), and reconciles per-skill symlinks into each installed runtime's verified native global skill path:
 
 | Runtime | Verified Global Skill Discovery Path | Reconciliation Mechanism |
 |---|---|---|
@@ -95,7 +95,13 @@ Soveraign and [Codebelt Agentic](https://github.com/codebeltnet/agentic) maintai
 | **GitHub Copilot CLI** (`copilot`) | `${COPILOT_HOME:-~/.copilot}/skills/` | Per-skill symlink to `~/.agents/skills/<name>` |
 | **Freebuff** (`freebuff`) | `~/.agents/skills/` (and `~/.claude/skills/`) | Canonical install root (native) |
 
+The only paths excluded from tree verification are `.git/` metadata and the Python bytecode caches `__pycache__/` and `__pypackages__/`, which skill scripts regenerate at run time.
+
 Running `soveraign-install-runtime` reconciles Codebelt skills automatically when additional runtimes are installed or updated. Once valid skills are present in persistent `/home/agent`, ordinary container startup reconciles offline and never contacts GitHub.
+
+**First provisioning needs network access.** On a fresh persistent home, the first container start clones the catalogue from GitHub. If that fails (for example, an offline first start), startup continues **without Codebelt skills**, and the failure is recorded in `~/.config/soveraign/skills-state.json` (`soveraign-sync-skills status`). Provisioning is retried on the next container start, on the next `soveraign-install-runtime` run, or immediately with `soveraign-sync-skills sync` once network access is available.
+
+**Automatic refresh.** Every interactive Bash shell (via `/etc/bash.bashrc`, so existing persistent homes with customized `~/.bashrc` files are covered too) starts a background `soveraign-sync-skills sync --if-stale --non-blocking`, with output in `~/.config/soveraign/skills-refresh.log`. The command handles opt-out, interval validation, and gating itself. It contacts GitHub only when `SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS` (default `86400`; `0` disables it) has passed since the last successful check **or failed attempt**, so an outage is retried at most once per interval. Run `soveraign-sync-skills refresh` to refresh or repair immediately.
 
 ### 3.4 Empirical Finding on Codex and System `bubblewrap`
 
