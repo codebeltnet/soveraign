@@ -56,7 +56,7 @@ docker exec -it <instance-name> tmux attach -t work
 
 ### Optional Native SSH Connectivity (Docker Compose & Kubernetes)
 
-OpenSSH Server is included in the image and **disabled by default** (`SOVERAIGN_SSH_ENABLED=false`). Docker Compose and Kubernetes share the exact same Soveraign SSH operating contract (public-key auth only, persistent `0600 root:root` host keys in `/home/agent/.config/soveraign/ssh/host_keys`, full PAM environment, SFTP, and forwarding).
+OpenSSH Server is included in the image and **disabled by default** (`SOVERAIGN_SSH_ENABLED=false`). Docker Compose and Kubernetes share the exact same Soveraign SSH operating contract (public-key auth only, persistent host keys in `/home/agent/.config/soveraign/ssh/host_keys` with `0600 root:root` private keys and `0644 root:root` `*.pub` public keys, full PAM environment, SFTP, and forwarding).
 
 To enable native SSH on a Docker Compose deployment (including Linux AMD64 containers through Docker Desktop on Windows):
 
@@ -116,7 +116,7 @@ By default (`SOVERAIGN_CODEBELT_SKILLS_ENABLED=true`), maintained [Codebelt Agen
 `docker/compose.yaml` scopes the Compose project name, container name, hostname, default network, and named volumes to `SOVERAIGN_INSTANCE_NAME` (or `COMPOSE_PROJECT_NAME` when explicitly set):
 
 - **Project name:** `${COMPOSE_PROJECT_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}`
-- **Container name:** `${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}`
+- **Container name and hostname:** `${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-${COMPOSE_PROJECT_NAME:-soveraign-agent}}}` (hostname omits the `SOVERAIGN_CONTAINER_NAME` override), so setting only `COMPOSE_PROJECT_NAME` still yields a unique container name
 - **Named volumes created per instance:**
   - `<instance>_soveraign_home` -> `/home/agent` (authentication state, runtime configs, conversation history, `.agent/skills`, `.agent/mcp`, SSH keys, shell/editor customizations, and post-deployment runtimes in `~/.local`)
   - `<instance>_soveraign_workspace` -> `/workspace` (Git repositories, worktrees, task artifacts, and active code)

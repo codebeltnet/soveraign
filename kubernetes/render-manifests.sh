@@ -117,6 +117,117 @@ assert_dns1123_label() {
     fi
 }
 
+assert_dns1123_subdomain() {
+    local name="$1" value="$2" label
+    local -a labels
+    local valid=true
+    if (( ${#value} > 253 )) || [[ -z "${value}" ]]; then
+        valid=false
+    else
+        IFS='.' read -r -a labels <<< "${value}"
+        # read drops empty trailing fields, so reject empty labels explicitly.
+        if [[ "${value}" == *. || "${value}" == .* || "${value}" == *..* ]]; then
+            valid=false
+        fi
+        for label in "${labels[@]}"; do
+            [[ "${label}" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || valid=false
+        done
+    fi
+    if [[ "${valid}" != "true" ]]; then
+        die "Invalid ${name} '${value}'. Must be a lowercase DNS-1123 subdomain (at most 253 chars of dot-separated DNS-1123 labels, each 1-63 chars of [a-z0-9-] starting and ending with alphanumeric)."
+    fi
+}
+
+# Strict dotted-quad IPv4 (each octet 0-255, no leading zeros, no shorthand such as 127.1).
+is_strict_ipv4() {
+    local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    [[ "$1" =~ ^${octet}\.${octet}\.${octet}\.${octet}$ ]]
+}
+
+# Parses an IPv6 literal (optionally with an embedded dotted-quad IPv4 suffix) and prints its
+# eight 16-bit groups as decimal numbers separated by spaces. Returns non-zero when invalid.
+# Scope IDs (%eth0), brackets, and prefix lengths are rejected.
+parse_ipv6_groups() {
+    local value="$1" needed=8 ipv4_groups="" head tail group
+    local -a head_groups=() tail_groups=() all_groups=()
+    [[ "${value}" == *:* && "${value}" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+
+    if [[ "${value}" == *.* ]]; then
+        local ipv4="${value##*:}"
+        is_strict_ipv4 "${ipv4}" || return 1
+        local o1 o2 o3 o4
+        IFS='.' read -r o1 o2 o3 o4 <<< "${ipv4}"
+        ipv4_groups="$(( o1 * 256 + o2 )) $(( o3 * 256 + o4 ))"
+        value="${value%:*}:"
+        needed=6
+        # A trailing single ':' now separates the IPv4 suffix; drop it unless it ends '::'.
+        [[ "${value}" == *:: ]] || value="${value%:}"
+    fi
+
+    local rest="${value#*::}"
+    [[ "${rest}" == *::* ]] && return 1
+    if [[ "${value}" == *::* ]]; then
+        head="${value%%::*}"
+        tail="${value#*::}"
+    else
+        head="${value}"
+        tail=""
+    fi
+
+    if [[ -n "${head}" ]]; then
+        [[ "${head}" == :* || "${head}" == *: ]] && return 1
+        IFS=':' read -r -a head_groups <<< "${head}"
+    fi
+    if [[ -n "${tail}" ]]; then
+        [[ "${tail}" == :* || "${tail}" == *: ]] && return 1
+        IFS=':' read -r -a tail_groups <<< "${tail}"
+    fi
+    for group in "${head_groups[@]}" "${tail_groups[@]}"; do
+        [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+
+    local count=$(( ${#head_groups[@]} + ${#tail_groups[@]} ))
+    if [[ "${value}" == *::* ]]; then
+        (( count < needed )) || return 1
+    else
+        (( count == needed )) || return 1
+    fi
+
+    for group in "${head_groups[@]}"; do all_groups+=("$(( 16#${group} ))"); done
+    if [[ "${value}" == *::* ]]; then
+        local i
+        for (( i = count; i < needed; i++ )); do all_groups+=(0); done
+    fi
+    for group in "${tail_groups[@]}"; do all_groups+=("$(( 16#${group} ))"); done
+    printf '%s' "${all_groups[*]}${ipv4_groups:+ ${ipv4_groups}}"
+}
+
+# Succeeds when the (already validated) address is loopback: 127.0.0.0/8, ::1 in any spelling,
+# or IPv4-mapped IPv6 loopback (::ffff:127.x.y.z).
+is_loopback_address() {
+    local value="$1" groups
+    if [[ "${value}" != *:* ]]; then
+        [[ "${value}" =~ ^127\. ]]
+        return
+    fi
+    groups="$(parse_ipv6_groups "${value}")" || return 1
+    local -a g
+    read -r -a g <<< "${groups}"
+    if (( g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 1 )); then
+        return 0
+    fi
+    (( g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 65535 && (g[6] >> 8) == 127 ))
+}
+
+is_valid_listen_address() {
+    local value="$1"
+    if [[ "${value}" == *:* ]]; then
+        parse_ipv6_groups "${value}" >/dev/null
+    else
+        is_strict_ipv4 "${value}"
+    fi
+}
+
 assert_no_control_chars() {
     local name="$1" value="$2"
     if printf '%s' "${value}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
@@ -126,8 +237,10 @@ assert_no_control_chars() {
 
 assert_k8s_quantity() {
     local name="$1" value="$2"
-    if [[ ! "${value}" =~ ^[0-9]+(\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$ ]]; then
-        die "Invalid ${name} '${value}'. Expected a positive Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi)."
+    # Kubernetes quantity grammar without a sign: <number><suffix>, where the suffix is a
+    # binary SI suffix, a decimal SI suffix, or a decimal exponent (e/E followed by a signed integer).
+    if [[ ! "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E|[eE][-+]?[0-9]+)?$ ]]; then
+        die "Invalid ${name} '${value}'. Expected a non-negative Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi, 1e3)."
     fi
 }
 
@@ -230,7 +343,11 @@ done
 assert_dns1123_label "namespace" "${NAMESPACE}"
 assert_dns1123_label "instance-name" "${INSTANCE_NAME}"
 
-if [[ ! "${IMAGE_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(@sha256:[0-9a-f]{64})?$ ]]; then
+# Exact SemVer 2.0.0 (with optional prerelease) or exact SemVer@sha256:...; never :latest.
+# Prerelease identifiers must be non-empty, and numeric identifiers must not have leading zeros.
+SEMVER_PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+SEMVER_REGEX="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${SEMVER_PRERELEASE_ID}(\.${SEMVER_PRERELEASE_ID})*)?(@sha256:[0-9a-f]{64})?$"
+if [[ ! "${IMAGE_VERSION}" =~ ${SEMVER_REGEX} ]]; then
     die "Invalid image-version '${IMAGE_VERSION}'. Pin an exact semantic version (for example 0.1.1) or immutable digest; floating tags like latest are rejected."
 fi
 
@@ -239,8 +356,8 @@ case "${TARGET_ARCH}" in
     *) die "Invalid target-arch '${TARGET_ARCH}'. Expected 'amd64' or 'arm64'." ;;
 esac
 
-if [[ -n "${NODE_NAME}" && ! "${NODE_NAME}" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]]; then
-    die "Invalid node-name '${NODE_NAME}'. Expected a valid Kubernetes node hostname."
+if [[ -n "${NODE_NAME}" ]]; then
+    assert_dns1123_subdomain "node-name" "${NODE_NAME}"
 fi
 
 assert_no_control_chars "agent-name" "${AGENT_NAME}"
@@ -262,8 +379,8 @@ fi
 if [[ ! "${SSH_PORT}" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
     die "Invalid ssh-port '${SSH_PORT}'. Expected an integer between 1 and 65535."
 fi
-if [[ ! "${SSH_LISTEN_ADDRESS}" =~ ^[0-9A-Fa-f:.]+$ ]]; then
-    die "Invalid ssh-listen-address '${SSH_LISTEN_ADDRESS}'."
+if ! is_valid_listen_address "${SSH_LISTEN_ADDRESS}"; then
+    die "Invalid ssh-listen-address '${SSH_LISTEN_ADDRESS}'. Expected an IPv4 or IPv6 address literal (default 127.0.0.1)."
 fi
 case "${SSH_SERVICE_TYPE}" in
     ClusterIP|LoadBalancer|NodePort) ;;
@@ -275,7 +392,7 @@ fi
 if [[ ( "${INCLUDE_SSH_SERVICE}" == "true" || "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ) && "${ENABLE_SSH}" != "true" ]]; then
     die "Rendering an SSH Kubernetes Service requires --enable-ssh."
 fi
-if [[ ( "${INCLUDE_SSH_SERVICE}" == "true" || "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ) && ( "${SSH_LISTEN_ADDRESS}" =~ ^127\. || "${SSH_LISTEN_ADDRESS}" == "::1" ) ]]; then
+if [[ ( "${INCLUDE_SSH_SERVICE}" == "true" || "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ) ]] && is_loopback_address "${SSH_LISTEN_ADDRESS}"; then
     die "Kubernetes SSH Services route traffic to the Pod IP and cannot reach loopback '${SSH_LISTEN_ADDRESS}'. Pass an explicit network-accessible listener address such as --ssh-listen-address 0.0.0.0."
 fi
 EFFECTIVE_SSH_SERVICE_PORT="${SSH_SERVICE_PORT:-${SSH_PORT}}"
@@ -327,20 +444,25 @@ HOST_WORKSPACE_PATH=""
 if [[ "${INCLUDE_LOCAL_STORAGE}" == "true" ]]; then
     [[ -n "${NODE_NAME}" ]] || die "--include-local-storage requires --node-name."
     [[ -n "${HOST_DATA_ROOT}" ]] || die "--include-local-storage requires --host-data-root."
-    if [[ ! "${HOST_DATA_ROOT}" =~ ^/[A-Za-z0-9._/-]+$ || "${HOST_DATA_ROOT}" == "/" || "${HOST_DATA_ROOT}" =~ (^|/)\.\.(/|$) ]]; then
-        die "Invalid host-data-root '${HOST_DATA_ROOT}'. Expected a clean absolute Linux directory path without '..'."
+    # Reject '.'/'..' segments and any value that is only slashes ('/', '//', '///'),
+    # which would otherwise normalize to the host root before /home and /workspace are appended.
+    host_data_root_trimmed="${HOST_DATA_ROOT}"
+    while [[ "${host_data_root_trimmed}" == */ ]]; do
+        host_data_root_trimmed="${host_data_root_trimmed%/}"
+    done
+    if [[ ! "${HOST_DATA_ROOT}" =~ ^/[A-Za-z0-9._/-]+$ || -z "${host_data_root_trimmed}" || "${HOST_DATA_ROOT}" =~ (^|/)\.{1,2}(/|$) ]]; then
+        die "Invalid host-data-root '${HOST_DATA_ROOT}'. Expected a clean absolute Linux directory path below the host root without '.' or '..' segments."
     fi
     if [[ -n "${STORAGE_CLASS_NAME}" ]]; then
-        assert_dns1123_label "storage-class" "${STORAGE_CLASS_NAME}"
+        assert_dns1123_subdomain "storage-class" "${STORAGE_CLASS_NAME}"
     fi
     assert_k8s_quantity "home-storage-size" "${HOME_STORAGE_SIZE}"
     assert_k8s_quantity "workspace-storage-size" "${WORKSPACE_STORAGE_SIZE}"
     assert_dns1123_label "home-pv" "${HOME_PV_NAME}"
     assert_dns1123_label "workspace-pv" "${WORKSPACE_PV_NAME}"
 
-    trimmed_root="${HOST_DATA_ROOT%/}"
-    HOST_HOME_PATH="${trimmed_root}/home"
-    HOST_WORKSPACE_PATH="${trimmed_root}/workspace"
+    HOST_HOME_PATH="${host_data_root_trimmed}/home"
+    HOST_WORKSPACE_PATH="${host_data_root_trimmed}/workspace"
 fi
 
 NODE_HOSTNAME_SELECTOR=""
@@ -422,10 +544,11 @@ if [[ "${RESOLVED_OUTPUT_DIR}" == "${RESOLVED_SOURCE_DIR}" ]]; then
     die "--output-dir must be separate from --source-dir so source templates are never overwritten in place."
 fi
 
+# Prints the rendered content of one template to stdout (written to disk only after every
+# template rendered successfully).
 render_template() {
     local file_name="$1"
     local src_path="${RESOLVED_SOURCE_DIR}/${file_name}"
-    local dst_path="${RESOLVED_OUTPUT_DIR}/${file_name}"
     [[ -f "${src_path}" ]] || die "Required Kubernetes manifest template '${src_path}' not found."
 
     local content key
@@ -444,7 +567,7 @@ render_template() {
         die "Unresolved placeholder(s) remaining in '${file_name}': ${unresolved}"
     fi
 
-    printf '%s\n' "${content}" > "${dst_path}"
+    printf '%s\n' "${content}"
 }
 
 MANIFESTS=(configmap.yml)
@@ -459,8 +582,27 @@ if [[ "${INCLUDE_TAILSCALE_SSH_SERVICE}" == "true" ]]; then
     MANIFESTS+=(ssh-service-tailscale.yml)
 fi
 
+# Every manifest file name this renderer can produce. Before writing, managed files that
+# this render does not produce are removed so a reused --output-dir never keeps stale optional
+# manifests (for example a previous SSH Service or local PVs) for kubectl apply -f to pick up.
+# Unrelated files in --output-dir are never touched.
+MANAGED_MANIFESTS=(configmap.yml local-storage.yml soveraign.yml ssh-service.yml ssh-service-tailscale.yml)
+
+declare -A RENDERED=()
 for m in "${MANIFESTS[@]}"; do
-    render_template "${m}"
+    RENDERED["${m}"]="$(render_template "${m}")" || exit 1
+done
+
+for stale in "${MANAGED_MANIFESTS[@]}"; do
+    stale_path="${RESOLVED_OUTPUT_DIR}/${stale}"
+    if [[ -z "${RENDERED[${stale}]+set}" && ( -f "${stale_path}" || -L "${stale_path}" ) ]]; then
+        rm -f -- "${stale_path}"
+        echo "Removed stale managed manifest '${stale_path}' not produced by this render."
+    fi
+done
+
+for m in "${MANIFESTS[@]}"; do
+    printf '%s\n' "${RENDERED[${m}]}" > "${RESOLVED_OUTPUT_DIR}/${m}"
 done
 
 echo "Rendered ${#MANIFESTS[@]} Kubernetes manifest(s) into '${RESOLVED_OUTPUT_DIR}':"

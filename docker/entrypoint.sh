@@ -69,6 +69,13 @@ ensure_directories() {
     if [[ ! -d "${HOME}/.ssh" ]]; then
         mkdir -p "${HOME}/.ssh"
     fi
+    # A pre-existing ~/.ssh may be root-owned (for example created by a manual
+    # `sudo` step or restored from a root-run archive). Reclaim only the directory
+    # itself, non-recursively, so the agent can manage authorized_keys and
+    # OpenSSH StrictModes accepts it.
+    if [[ "$(stat -c '%u:%g' "${HOME}/.ssh" 2>/dev/null || echo '')" != "$(id -u):$(id -g)" ]]; then
+        sudo -n chown "$(id -u):$(id -g)" "${HOME}/.ssh"
+    fi
     chmod 0700 "${HOME}/.ssh"
 
     if [[ -w "${WORKSPACE_DIR}" ]] || mkdir -p "${WORKSPACE_DIR}" 2>/dev/null; then
@@ -363,7 +370,7 @@ bootstrap_codebelt_skills() {
 merge_declarative_authorized_keys() {
     local auth_keys="${HOME}/.ssh/authorized_keys"
     local declared=""
-    local tmp_block tmp_out
+    local tmp_out
 
     if [[ -n "${SOVERAIGN_SSH_AUTHORIZED_KEYS:-}" ]]; then
         declared="${SOVERAIGN_SSH_AUTHORIZED_KEYS}"
@@ -384,40 +391,53 @@ merge_declarative_authorized_keys() {
     local cleaned
     cleaned="$(printf '%s\n' "${declared}" | sed 's/\r$//' | awk 'NF > 0 && $0 !~ /^[[:space:]]*#/ { print }')"
 
-    if [[ -z "${cleaned}" ]]; then
-        if [[ -f "${auth_keys}" ]]; then
-            chmod 0600 "${auth_keys}"
-        fi
+    if [[ -z "${cleaned}" && ! -f "${auth_keys}" ]]; then
         return 0
     fi
 
-    tmp_block="$(mktemp "${HOME}/.ssh/.auth_keys.block.XXXXXX")"
     tmp_out="$(mktemp "${HOME}/.ssh/.auth_keys.out.XXXXXX")"
-    {
-        printf '%s\n' "${AUTH_KEYS_START}"
-        printf '%s\n' "${cleaned}"
-        printf '%s\n' "${AUTH_KEYS_END}"
-    } > "${tmp_block}"
 
-    if [[ ! -f "${auth_keys}" ]]; then
-        cp "${tmp_block}" "${tmp_out}"
-    else
-        awk -v s="${AUTH_KEYS_START}" -v e="${AUTH_KEYS_END}" '
-            $0 == s { skip = 1; next }
-            $0 == e { skip = 0; next }
+    if [[ -f "${auth_keys}" && ! -r "${auth_keys}" ]]; then
+        sudo -n chown "$(id -u):$(id -g)" "${auth_keys}"
+    fi
+    if [[ -f "${auth_keys}" ]]; then
+        # Keep every unmanaged (operator or third-party) line and drop only the
+        # Soveraign-managed block. Refuse to rewrite the file when the markers are
+        # not strictly paired, because guessing where an unclosed block ends could
+        # either drop operator keys or silently keep revoked managed keys.
+        if ! awk -v s="${AUTH_KEYS_START}" -v e="${AUTH_KEYS_END}" '
+            $0 == s { if (skip) { bad = 1; exit } skip = 1; next }
+            $0 == e { if (!skip) { bad = 1; exit } skip = 0; next }
             !skip { print }
-        ' "${auth_keys}" > "${tmp_out}"
-        if [[ -s "${tmp_out}" ]]; then
-            if [[ "$(tail -c 1 "${tmp_out}" | wc -l)" -eq 0 ]]; then
-                printf '\n' >> "${tmp_out}"
-            fi
+            END { if (bad || skip) exit 3 }
+        ' "${auth_keys}" > "${tmp_out}"; then
+            rm -f "${tmp_out}"
+            echo "ERROR: ${auth_keys} contains unpaired '${AUTH_KEYS_START}' / '${AUTH_KEYS_END}' markers. Repair or remove the incomplete managed block, then restart; the file was left unchanged." >&2
+            exit 1
         fi
-        cat "${tmp_block}" >> "${tmp_out}"
     fi
 
+    if [[ -n "${cleaned}" ]]; then
+        if [[ -s "${tmp_out}" && "$(tail -c 1 "${tmp_out}" | wc -l)" -eq 0 ]]; then
+            printf '\n' >> "${tmp_out}"
+        fi
+        {
+            printf '%s\n' "${AUTH_KEYS_START}"
+            printf '%s\n' "${cleaned}"
+            printf '%s\n' "${AUTH_KEYS_END}"
+        } >> "${tmp_out}"
+    fi
+
+    # Atomically replace the file inside the agent-owned ~/.ssh so a previously
+    # root-owned authorized_keys is also reclaimed as 0600 agent-owned.
     chmod 0600 "${tmp_out}"
     mv -f "${tmp_out}" "${auth_keys}"
-    rm -f "${tmp_block}"
+}
+
+derive_public_host_key() {
+    # Pass paths as positional arguments so they are never parsed as shell syntax
+    # by the root shell that performs the redirection.
+    sudo -n sh -c 'ssh-keygen -y -f "$1" > "$2"' soveraign-derive-host-key "$1" "$1.pub"
 }
 
 prepare_ssh_host_keys() {
@@ -435,7 +455,7 @@ prepare_ssh_host_keys() {
             sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key"
             sudo -n chmod 0600 "${host_key_dir}/ssh_host_${kt}_key"
             if ! sudo -n test -s "${host_key_dir}/ssh_host_${kt}_key.pub"; then
-                sudo -n sh -c "ssh-keygen -y -f '${host_key_dir}/ssh_host_${kt}_key' > '${host_key_dir}/ssh_host_${kt}_key.pub'"
+                derive_public_host_key "${host_key_dir}/ssh_host_${kt}_key"
             fi
             sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
             sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
@@ -451,7 +471,7 @@ prepare_ssh_host_keys() {
                 cand="${legacy_dir}/ssh_host_${kt}_key"
                 if sudo -n test -s "${cand}" && sudo -n ssh-keygen -y -f "${cand}" >/dev/null 2>&1; then
                     sudo -n install -o root -g root -m 0600 "${cand}" "${host_key_dir}/ssh_host_${kt}_key"
-                    sudo -n sh -c "ssh-keygen -y -f '${host_key_dir}/ssh_host_${kt}_key' > '${host_key_dir}/ssh_host_${kt}_key.pub'"
+                    derive_public_host_key "${host_key_dir}/ssh_host_${kt}_key"
                     sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
                     sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
                     echo "Preserved existing SSH ${kt} host key from '${cand}' into '${host_key_dir}'."
@@ -479,8 +499,15 @@ configure_sshd() {
     local host_key_dir="${SOVERAIGN_SSH_HOST_KEY_DIR:-${CONFIG_DIR}/ssh/host_keys}"
     local runtime_dir="/run/soveraign"
     local sshd_config="${runtime_dir}/sshd_config"
-    local tmp_cfg kt
+    local runtime_user tmp_cfg kt
+    runtime_user="$(id -un)"
 
+    if [[ ! "${host_key_dir}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+        # The path is written into sshd_config and handled by root; restrict it to a
+        # conservative character set so it can never inject config or shell syntax.
+        echo "ERROR: Invalid SOVERAIGN_SSH_HOST_KEY_DIR='${host_key_dir}'. Expected an absolute path containing only letters, digits, '.', '_', '-', and '/'." >&2
+        exit 1
+    fi
     if [[ ! "${ssh_port}" =~ ^[0-9]+$ ]] || (( ssh_port < 1 || ssh_port > 65535 )); then
         echo "ERROR: Invalid SOVERAIGN_SSH_PORT='${ssh_port}'. Expected integer between 1 and 65535." >&2
         exit 1
@@ -511,9 +538,10 @@ configure_sshd() {
                 printf 'HostKey %s/ssh_host_%s_key\n' "${host_key_dir}" "${kt}"
             fi
         done
+        # Allow only the image's configured runtime user (AGENT_USER build arg).
+        printf 'AllowUsers %s\n' "${runtime_user}"
         cat <<'EOF'
 PermitRootLogin no
-AllowUsers agent
 StrictModes yes
 PubkeyAuthentication yes
 AuthorizedKeysFile .ssh/authorized_keys
@@ -540,7 +568,7 @@ EOF
     # Fail fast with transparent diagnostics if sshd configuration is invalid.
     sudo -n /usr/sbin/sshd -t -f "${sshd_config}"
 
-    echo "Soveraign SSH enabled on ${ssh_listen}:${ssh_port} (public-key auth only, user 'agent')."
+    echo "Soveraign SSH enabled on ${ssh_listen}:${ssh_port} (public-key auth only, user '${runtime_user}')."
     for kt in ed25519 rsa ecdsa; do
         if [[ -r "${host_key_dir}/ssh_host_${kt}_key.pub" ]]; then
             ssh-keygen -lf "${host_key_dir}/ssh_host_${kt}_key.pub"
