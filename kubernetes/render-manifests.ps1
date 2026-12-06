@@ -445,38 +445,141 @@ foreach ($fileName in $manifestsToRender) {
     $renderedContents[$fileName] = $rendered
 }
 
-# Stage every rendered manifest as a hidden temporary file (an extension kubectl apply -f
-# ignores) before touching existing files. Only when all staged writes succeed are they
-# renamed into place, and only then are stale managed manifests removed, so a failed write
-# never leaves OutputDir with stale resources already deleted or a partial render.
-$stagedPaths = [ordered]@{}
-try {
-    foreach ($fileName in $renderedContents.Keys) {
-        $stagedPath = Join-Path $fullOutputDir ".$fileName.$PID.tmp"
-        $stagedPaths[$fileName] = $stagedPath
-        [System.IO.File]::WriteAllText($stagedPath, $renderedContents[$fileName], $utf8NoBom)
-    }
-}
-catch {
-    foreach ($stagedPath in $stagedPaths.Values) {
-        Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
-    }
-    throw
-}
-
-$renderedPaths = [System.Collections.Generic.List[string]]::new()
-foreach ($fileName in $stagedPaths.Keys) {
+# Validate every destination path before creating staged files or backups so an existing
+# directory can never be silently moved into or leave a partial render.
+foreach ($fileName in $renderedContents.Keys) {
     $dstPath = Join-Path $fullOutputDir $fileName
-    Move-Item -LiteralPath $stagedPaths[$fileName] -Destination $dstPath -Force
-    $renderedPaths.Add($dstPath)
+    if (Test-Path -LiteralPath $dstPath -PathType Container) {
+        throw "Cannot write rendered manifest '$fileName': destination '$dstPath' is a directory."
+    }
 }
 
+$staleManifestNames = [System.Collections.Generic.List[string]]::new()
 foreach ($staleName in $managedManifestNames) {
     $stalePath = Join-Path $fullOutputDir $staleName
     if (-not $renderedContents.Contains($staleName) -and (Test-Path -LiteralPath $stalePath -PathType Leaf)) {
-        Remove-Item -LiteralPath $stalePath -Force
-        Write-Host "Removed stale managed manifest '$stalePath' not produced by this render."
+        $staleManifestNames.Add($staleName)
     }
+}
+
+# Stage every rendered manifest as a hidden temporary file (an extension kubectl apply -f
+# ignores) and back up existing managed files that will be replaced or removed before
+# touching any live file. If committing or removing a stale manifest fails partway through,
+# roll back all earlier changes so OutputDir never ends up with a partial render.
+$stagedPaths = [ordered]@{}
+$backupPaths = [ordered]@{}
+
+$removeTempFiles = {
+    param([switch]$KeepBackups)
+    foreach ($p in $stagedPaths.Values) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not $KeepBackups) {
+        foreach ($p in $backupPaths.Values) {
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+$backupTargets = [System.Collections.Generic.List[string]]::new()
+foreach ($fileName in $renderedContents.Keys) { $backupTargets.Add($fileName) }
+foreach ($staleName in $staleManifestNames) { $backupTargets.Add($staleName) }
+
+try {
+    foreach ($fileName in $renderedContents.Keys) {
+        $stagedPath = Join-Path $fullOutputDir ".$fileName.$PID.tmp"
+        if (Test-Path -LiteralPath $stagedPath -PathType Container) {
+            throw "Failed to write rendered manifest '$fileName' into '$fullOutputDir': staging path '$stagedPath' is a directory. Existing files were left unchanged."
+        }
+        $stagedPaths[$fileName] = $stagedPath
+        [System.IO.File]::WriteAllText($stagedPath, $renderedContents[$fileName], $utf8NoBom)
+    }
+
+    foreach ($fileName in $backupTargets) {
+        $dstPath = Join-Path $fullOutputDir $fileName
+        if (Test-Path -LiteralPath $dstPath -PathType Leaf) {
+            $backupPath = Join-Path $fullOutputDir ".$fileName.$PID.bak"
+            if (Test-Path -LiteralPath $backupPath -PathType Container) {
+                throw "Failed to back up existing manifest '$fileName' in '$fullOutputDir': backup path '$backupPath' is a directory. Existing files were left unchanged."
+            }
+            $backupPaths[$fileName] = $backupPath
+            [System.IO.File]::Copy($dstPath, $backupPath, $true)
+        }
+    }
+}
+catch {
+    & $removeTempFiles
+    throw
+}
+
+$committedNames = [System.Collections.Generic.List[string]]::new()
+$removedStaleNames = [System.Collections.Generic.List[string]]::new()
+$renderedPaths = [System.Collections.Generic.List[string]]::new()
+
+try {
+    foreach ($fileName in $stagedPaths.Keys) {
+        $dstPath = Join-Path $fullOutputDir $fileName
+        if (Test-Path -LiteralPath $dstPath -PathType Container) {
+            throw "Cannot commit rendered manifest '$fileName': destination '$dstPath' is a directory."
+        }
+        [System.IO.File]::Move($stagedPaths[$fileName], $dstPath, $true)
+        $committedNames.Add($fileName)
+        $renderedPaths.Add($dstPath)
+    }
+
+    foreach ($staleName in $staleManifestNames) {
+        $stalePath = Join-Path $fullOutputDir $staleName
+        Remove-Item -LiteralPath $stalePath -Force
+        $removedStaleNames.Add($staleName)
+    }
+}
+catch {
+    $commitError = $_
+    $rollbackErrors = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($staleName in $removedStaleNames) {
+        $dstPath = Join-Path $fullOutputDir $staleName
+        try {
+            [System.IO.File]::Move($backupPaths[$staleName], $dstPath, $true)
+        }
+        catch {
+            $rollbackErrors.Add("Failed to restore removed manifest '$dstPath' from backup '$($backupPaths[$staleName])': $($_.Exception.Message)")
+        }
+    }
+
+    foreach ($fileName in $committedNames) {
+        $dstPath = Join-Path $fullOutputDir $fileName
+        try {
+            if ($backupPaths.Contains($fileName)) {
+                [System.IO.File]::Move($backupPaths[$fileName], $dstPath, $true)
+            }
+            elseif (Test-Path -LiteralPath $dstPath -PathType Leaf) {
+                Remove-Item -LiteralPath $dstPath -Force
+            }
+        }
+        catch {
+            $rollbackErrors.Add("Failed to roll back manifest '$dstPath': $($_.Exception.Message)")
+        }
+    }
+
+    & $removeTempFiles -KeepBackups:($rollbackErrors.Count -gt 0)
+
+    if ($rollbackErrors.Count -gt 0) {
+        throw "Failed to commit rendered manifests into '$fullOutputDir' ($($commitError.Exception.Message)), and rollback was incomplete: $($rollbackErrors -join '; '). Inspect '$fullOutputDir' and any remaining .*.$PID.bak files."
+    }
+
+    throw "Failed to commit rendered manifests into '$fullOutputDir' ($($commitError.Exception.Message)). Previous files were restored."
+}
+
+& $removeTempFiles
+
+foreach ($staleName in $removedStaleNames) {
+    $stalePath = Join-Path $fullOutputDir $staleName
+    Write-Host "Removed stale managed manifest '$stalePath' not produced by this render."
 }
 
 Write-Host "Rendered $($renderedPaths.Count) Kubernetes manifest(s) into '$fullOutputDir':"
