@@ -429,6 +429,35 @@ configure_runtime_attribution() {
     esac
 }
 
+reconcile_codebelt_skills() {
+    local mode="${1:-reconcile}"
+    if ! command -v soveraign-sync-skills >/dev/null 2>&1; then
+        return 0
+    fi
+    case "${SOVERAIGN_CODEBELT_SKILLS_ENABLED:-true}" in
+        0|false|FALSE|no|NO|off|OFF) return 0 ;;
+    esac
+
+    # A failed initial sync still records a state file (with an empty catalogue), so
+    # judge provisioning by the recorded contents rather than by file existence.
+    local state_file="${HOME}/.config/soveraign/skills-state.json"
+    if ! jq -e '(.commit // "" | test("^[0-9a-f]{40}$")) and ((.managedSkills // {}) | type == "object" and length > 0)' "${state_file}" >/dev/null 2>&1; then
+        if ! soveraign-sync-skills sync --initial --non-blocking; then
+            echo "WARNING: Initial Codebelt Agentic skills provisioning did not complete; run 'soveraign-sync-skills sync' when network access is available." >&2
+        fi
+        return 0
+    fi
+
+    if [[ "${mode}" == "update" ]]; then
+        # The stale-gated refresh may return early without touching links, so always
+        # reconcile offline afterwards to link skills into newly installed runtimes.
+        if ! soveraign-sync-skills sync --if-stale --non-blocking; then
+            echo "WARNING: Codebelt Agentic skills refresh failed; preserving existing installation and reconciling offline." >&2
+        fi
+    fi
+    soveraign-sync-skills reconcile || true
+}
+
 install_npm_runtime() {
     local runtime="$1"
     local pkg="$2"
@@ -546,6 +575,8 @@ update_runtimes() {
         done
         if [[ "${updated}" -eq 0 ]]; then
             echo "No supported agent runtimes are currently installed. Specify a runtime name (e.g., 'soveraign-install-runtime codex') to install one."
+        else
+            reconcile_codebelt_skills "update"
         fi
         return 0
     fi
@@ -555,6 +586,7 @@ update_runtimes() {
         for rt in "${SUPPORTED_RUNTIMES[@]}"; do
             install_one "${rt}"
         done
+        reconcile_codebelt_skills "update"
         return 0
     fi
 
@@ -562,6 +594,7 @@ update_runtimes() {
     for target in "$@"; do
         install_one "${target}"
     done
+    reconcile_codebelt_skills "update"
 }
 
 main() {
@@ -587,6 +620,7 @@ main() {
             for rt in "${SUPPORTED_RUNTIMES[@]}"; do
                 install_one "${rt}"
             done
+            reconcile_codebelt_skills "reconcile"
             ;;
         *)
             ensure_non_root
@@ -595,6 +629,7 @@ main() {
             for target in "$@"; do
                 install_one "${target}"
             done
+            reconcile_codebelt_skills "reconcile"
             ;;
     esac
 }

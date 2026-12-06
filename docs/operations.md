@@ -54,6 +54,53 @@ ssh operator@execution-host
 docker exec -it <instance-name> tmux attach -t work
 ```
 
+### Optional Native SSH Connectivity (Docker Compose & Kubernetes)
+
+OpenSSH Server is included in the image and **disabled by default** (`SOVERAIGN_SSH_ENABLED=false`). Docker Compose and Kubernetes share the exact same Soveraign SSH operating contract (public-key auth only, persistent host keys in `/home/agent/.config/soveraign/ssh/host_keys` with `0600 root:root` private keys and `0644 root:root` `*.pub` public keys, full PAM environment, SFTP, and forwarding).
+
+To enable native SSH on a Docker Compose deployment (including Linux AMD64 containers through Docker Desktop on Windows):
+
+1. Download the version-aligned standalone release assets (`compose.yml`, `compose.ssh.yml`, `agent.env.example`) from the GitHub Release — or use `docker/compose.yaml`, `examples/compose.ssh.yml`, and `examples/agent.env.example` from a repository checkout.
+2. Copy `agent.env.example` to a private `.env` file, set a unique `SOVERAIGN_INSTANCE_NAME`, set both `SOVERAIGN_GIT_USER_NAME` and `SOVERAIGN_GIT_USER_EMAIL` to the digital colleague's identity (reconciling global Git identity and `alias.bot` automatically), and add your operator SSH **public** key (`*.pub`, never a private key) to `SOVERAIGN_SSH_AUTHORIZED_KEYS`.
+3. Choose your host interface binding (never exposed publicly by default):
+   - **Localhost only (default):** keep `SOVERAIGN_SSH_BIND_ADDRESS=127.0.0.1` and `SOVERAIGN_SSH_HOST_PORT=2222`.
+   - **Direct private LAN access:** set `SOVERAIGN_SSH_BIND_ADDRESS=<host-private-lan-ip>` and restrict TCP `2222` in your host firewall to trusted LAN workstations.
+   - **Optional host-level VPN (WireGuard / Tailscale):** run the VPN client on the host (never inside the Soveraign image) and set `SOVERAIGN_SSH_BIND_ADDRESS=<host-vpn-ip>` (for example `100.x.y.z` from `tailscale ip -4`).
+4. Start with the SSH override:
+   ```bash
+   # From standalone GitHub Release assets:
+   docker compose -f compose.yml -f compose.ssh.yml --env-file .env up -d
+
+   # Or from a repository checkout (backward-compatible path):
+   docker compose -f docker/compose.yaml -f examples/compose.ssh.yml --env-file .env up -d
+   ```
+5. Verify the persistent host key fingerprint (`docker logs <instance-name> | grep SHA256:`), configure `~/.ssh/config`, and connect as user `agent`.
+
+For complete private LAN, LoadBalancer, WireGuard, Tailscale, firewall, and remote IDE (Orca) guidance across both Docker Compose and Kubernetes, see [docs/remote-connectivity.md](remote-connectivity.md) and [kubernetes/README.md](../kubernetes/README.md).
+
+### Docker Desktop on Windows (Linux AMD64 Containers)
+
+Docker Compose is a **first-class** Soveraign deployment option alongside native ARM64 and AMD64 Kubernetes clusters, including **AMD64 Linux containers running through Docker Desktop on Windows** (WSL 2 / LinuxKit backend):
+
+- **Linux containers vs. native Windows execution:** Running Soveraign through Docker Desktop executes the exact same `linux/amd64` Ubuntu 26.04 LTS OCI image, entrypoint, runtimes, skills, and SSH contract as a Linux Docker host. Native Windows agent environments (Windows containers or host-Windows provisioning) remain outside `v0.1.1` scope.
+- **Named volumes by default:** Always keep the default Docker named volumes (`soveraign_home`, `soveraign_workspace`, `soveraign_cache`) rather than binding Windows NTFS paths (`C:\...`) into `/home/agent` or `/workspace`. Named volumes reside on Docker Desktop's Linux ext4 filesystem, preserving POSIX permissions (`0600` SSH host keys, `0700` `~/.ssh`), symbolic links (used by `soveraign-sync-skills` runtime discovery), SQLite file locking, and fast Git status performance.
+- **Declarative Git identity & `git-visual-commits`:** Setting both `SOVERAIGN_GIT_USER_NAME` and `SOVERAIGN_GIT_USER_EMAIL` in `.env` automatically configures global `user.name`, `user.email`, and the `git bot` alias (`alias.bot`) in `~/.gitconfig` on startup, detects conflicting identity config, preserves unrelated Git settings, and persists across container replacement.
+- **Remote IDE access from Windows:** With `compose.ssh.yml` bound to `127.0.0.1:2222` (or a private LAN / host Tailscale IP), Windows `ssh`, `sftp`, and Orca connect directly to the Linux container using standard `%USERPROFILE%\.ssh\config`.
+
+### Optional GitHub CLI Authentication and Workspace Layout
+
+Clone Git repositories into independent per-repository directories under `/workspace/<organization>/<repository>` rather than initializing `/workspace` itself as a Git repository. Keep GitHub account authentication strictly separate from Git commit attribution (`SOVERAIGN_GIT_USER_NAME` / `SOVERAIGN_GIT_USER_EMAIL`). If the digital colleague requires authenticated GitHub operations using its authorized GitHub account:
+
+```bash
+gh auth login --hostname github.com --git-protocol https --web
+gh auth setup-git --hostname github.com
+gh auth status --hostname github.com
+```
+
+### Codebelt Agentic Skills Maintenance
+
+By default (`SOVERAIGN_CODEBELT_SKILLS_ENABLED=true`), maintained [Codebelt Agentic](https://github.com/codebeltnet/agentic) skills are installed into persistent `/home/agent/.agents/skills` and reconciled across installed runtimes without contacting GitHub during ordinary startup when valid skills already exist. Use `soveraign-sync-skills status`, `soveraign-sync-skills verify`, `soveraign-sync-skills reconcile`, and `soveraign-sync-skills refresh` to inspect or refresh them, or set `SOVERAIGN_CODEBELT_SKILLS_ENABLED=false` to opt out.
+
 ### What Survives Disconnects, Restarts, and Replacements
 
 | Event | Live `tmux` Sessions & Processes | Container Writable Layer (e.g., `sudo apt-get` packages) | Persistent Volumes (`/home/agent`, `/workspace`, `/home/agent/.cache`) |
@@ -69,7 +116,7 @@ docker exec -it <instance-name> tmux attach -t work
 `docker/compose.yaml` scopes the Compose project name, container name, hostname, default network, and named volumes to `SOVERAIGN_INSTANCE_NAME` (or `COMPOSE_PROJECT_NAME` when explicitly set):
 
 - **Project name:** `${COMPOSE_PROJECT_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}`
-- **Container name:** `${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}`
+- **Container name and hostname:** `${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-${COMPOSE_PROJECT_NAME:-soveraign-agent}}}` (hostname omits the `SOVERAIGN_CONTAINER_NAME` override), so setting only `COMPOSE_PROJECT_NAME` still yields a unique container name
 - **Named volumes created per instance:**
   - `<instance>_soveraign_home` -> `/home/agent` (authentication state, runtime configs, conversation history, `.agent/skills`, `.agent/mcp`, SSH keys, shell/editor customizations, and post-deployment runtimes in `~/.local`)
   - `<instance>_soveraign_workspace` -> `/workspace` (Git repositories, worktrees, task artifacts, and active code)
@@ -223,11 +270,11 @@ Soveraign never auto-updates running deployments. Upgrade intentionally:
 
 1. Review [CHANGELOG.md](../CHANGELOG.md) and [docs/compatibility.md](compatibility.md) for breaking changes or migration notes.
 2. Back up `<instance>_soveraign_home` and `<instance>_soveraign_workspace` before major or minor upgrades.
-3. Update `SOVERAIGN_IMAGE` in your private `.env` file to an exact Docker Hub release or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.0` or `docker.io/codebeltnet/soveraign:0.1.0@sha256:...`). Optionally verify it first with `gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.0 --repo codebeltnet/soveraign`. Floating tags (`0.1`, `0`) never trigger replacement on their own. A running container changes only when you pull and recreate it.
+3. Update `SOVERAIGN_IMAGE` in your private `.env` file to an exact Docker Hub release or immutable digest (e.g., `docker.io/codebeltnet/soveraign:0.1.1` or `docker.io/codebeltnet/soveraign:0.1.1@sha256:...`). Optionally verify it first with `gh attestation verify oci://docker.io/codebeltnet/soveraign:0.1.1 --repo codebeltnet/soveraign`. Floating tags (`0.1`, `0`) never trigger replacement on their own. A running container changes only when you pull and recreate it.
 4. Pull and recreate the container while keeping volumes attached:
    ```bash
    docker compose -f docker/compose.yaml --env-file .env pull
    docker compose -f docker/compose.yaml --env-file .env up -d --force-recreate
    ```
 5. Re-run any instance provisioning script if you rely on OS packages installed outside `/home/agent` and `/workspace`.
-6. Verify identity, toolchains, persisted workspaces, dotfiles, and post-deployment runtimes in `~/.local`.
+6. Verify identity, toolchains, persisted workspaces, dotfiles, post-deployment runtimes in `~/.local`, provider and GitHub auth, SSH host keys (if enabled), and Codebelt skills (`soveraign-sync-skills status`). Existing `v0.1.0` volumes upgrade to `v0.1.1` in place without reauthentication or data loss. For Kubernetes upgrades and durable `kubectl scale --replicas=0` kill switches, see [kubernetes/README.md](../kubernetes/README.md).

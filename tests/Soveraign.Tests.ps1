@@ -147,8 +147,8 @@ Describe 'Release engineering and distribution policy invariants' {
     }
 
     It 'pins the reference Compose deployment and example to an exact Docker Hub release' {
-        Get-Content -LiteralPath $script:ComposePath -Raw | Should -Match 'image: \$\{SOVERAIGN_IMAGE:-docker\.io/codebeltnet/soveraign:0\.1\.0\}'
-        Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/agent.env.example') -Raw | Should -Match '(?m)^SOVERAIGN_IMAGE=docker\.io/codebeltnet/soveraign:0\.1\.0$'
+        Get-Content -LiteralPath $script:ComposePath -Raw | Should -Match 'image: \$\{SOVERAIGN_IMAGE:-docker\.io/codebeltnet/soveraign:0\.1\.1\}'
+        Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/agent.env.example') -Raw | Should -Match '(?m)^SOVERAIGN_IMAGE=docker\.io/codebeltnet/soveraign:0\.1\.1$'
     }
 }
 
@@ -189,12 +189,460 @@ Describe 'Dockerfile architecture, autonomy, and runtime separation invariants' 
         $script:Dockerfile | Should -Not -Match '(?m)^\s+docker-ce\s*\\?$'
     }
 
-    It 'uses Unix LF line endings in entrypoint and runtime installer scripts' {
-        $entrypointBytes = [System.IO.File]::ReadAllBytes($script:EntrypointPath)
-        ($entrypointBytes -contains 13) | Should -BeFalse
+    It 'uses Unix LF line endings in entrypoint, runtime installer, skills sync, and Kubernetes render scripts' {
+        foreach ($relPath in @(
+                'docker/entrypoint.sh',
+                'docker/scripts/soveraign-install-runtime',
+                'docker/scripts/soveraign-sync-skills',
+                'kubernetes/render-manifests.sh'
+            )) {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $script:RepoRoot $relPath))
+            ($bytes -contains 13) | Should -BeFalse -Because $relPath
+        }
+    }
 
-        $installerBytes = [System.IO.File]::ReadAllBytes($script:RuntimeInstallerPath)
-        ($installerBytes -contains 13) | Should -BeFalse
+    It 'includes openssh-server, iproute2, and pinned skills CLI while excluding build-time SSH host keys, VPN tools, and bubblewrap' {
+        $script:Dockerfile | Should -Match '(?m)^\s+openssh-server\s*\\$'
+        $script:Dockerfile | Should -Match '(?m)^\s+iproute2\s*\\$'
+        $script:Dockerfile | Should -Match 'ARG SKILLS_CLI_VERSION='
+        $script:Dockerfile | Should -Match 'rm -f /etc/ssh/ssh_host_\*'
+        $script:Dockerfile | Should -Not -Match '(?m)^\s+bubblewrap\s*\\?$'
+        $script:Dockerfile | Should -Not -Match '(?i)tailscale'
+        $script:Dockerfile | Should -Not -Match '(?i)wireguard'
+    }
+}
+
+Describe 'Codebelt Agentic skills provisioning contract' {
+    BeforeAll {
+        $script:SkillsSyncPath = Join-Path $script:RepoRoot 'docker/scripts/soveraign-sync-skills'
+        $script:SkillsSync = Get-Content -LiteralPath $script:SkillsSyncPath -Raw
+    }
+
+    It 'tracks the authoritative upstream repository, excludes deprecated skills, and preserves opt-out and locking' {
+        $script:SkillsSync | Should -Match 'https://github\.com/codebeltnet/agentic'
+        $script:SkillsSync | Should -Match 'skill-creator-agnostic'
+        $script:SkillsSync | Should -Match 'SOVERAIGN_CODEBELT_SKILLS_ENABLED'
+        $script:SkillsSync | Should -Match 'SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS'
+        $script:SkillsSync | Should -Match '\bflock\b'
+        $script:SkillsSync | Should -Match 'has_active_runtime_process'
+        $script:SkillsSync | Should -Match 'skills add'
+    }
+}
+
+Describe 'Declarative Git identity and git-visual-commits contract' {
+    BeforeAll {
+        $script:Entrypoint = Get-Content -LiteralPath $script:EntrypointPath -Raw
+    }
+
+    It 'reconciles global Git user.name, user.email, and alias.bot directly in ~/.gitconfig with conflict detection' {
+        $script:Entrypoint | Should -Match 'reconcile_git_identity'
+        $script:Entrypoint | Should -Match 'alias\.bot'
+        $script:Entrypoint | Should -Match 'GIT_AUTHOR_NAME'
+        $script:Entrypoint | Should -Match 'GIT_COMMITTER_EMAIL'
+        $script:Entrypoint | Should -Match 'Conflicting global Git identity'
+        $script:Entrypoint | Should -Match 'Incomplete declarative Git identity'
+        $script:Entrypoint | Should -Not -Match '(?i)aicia'
+    }
+}
+
+Describe 'Declarative Kubernetes manifests and render script contract' {
+    BeforeAll {
+        $script:K8sDir = Join-Path $script:RepoRoot 'kubernetes'
+        $script:RenderPs1 = Join-Path $script:K8sDir 'render-manifests.ps1'
+        $script:SoveraignYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'soveraign.yml') -Raw
+        $script:LocalStorageYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'local-storage.yml') -Raw
+        $script:ConfigMapYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'configmap.yml') -Raw
+        $script:SshServiceYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'ssh-service.yml') -Raw
+        $script:TailscaleServiceYml = Get-Content -LiteralPath (Join-Path $script:K8sDir 'ssh-service-tailscale.yml') -Raw
+        $script:ComposeSshYml = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'examples/compose.ssh.yml') -Raw
+    }
+
+    It 'uses .yml for newly authored Kubernetes and Compose override YAML files' {
+        foreach ($name in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'ssh-service.yml', 'ssh-service-tailscale.yml', 'README.md', 'render-manifests.ps1', 'render-manifests.sh') {
+            Test-Path -LiteralPath (Join-Path $script:K8sDir $name) -PathType Leaf | Should -BeTrue -Because $name
+        }
+        @(Get-ChildItem -LiteralPath $script:K8sDir -Filter '*.yaml').Count | Should -Be 0
+    }
+
+    It 'enforces single-instance Recreate strategy, ndots 1 DNS, disabled SA token, Retain storage, private SSH Services, and loopback Compose SSH default' {
+        $script:SoveraignYml | Should -Match 'replicas:\s*1'
+        $script:SoveraignYml | Should -Match 'type:\s*Recreate'
+        $script:SoveraignYml | Should -Match 'automountServiceAccountToken:\s*false'
+        $script:SoveraignYml | Should -Match 'name:\s*ndots'
+        $script:SoveraignYml | Should -Match 'value:\s*"1"'
+        $script:SoveraignYml | Should -Match 'privileged:\s*false'
+        $script:SoveraignYml | Should -Not -Match '/var/run/docker\.sock'
+        $script:LocalStorageYml | Should -Match 'persistentVolumeReclaimPolicy:\s*Retain'
+        $script:SshServiceYml | Should -Match 'kind:\s*Service'
+        $script:TailscaleServiceYml | Should -Match 'loadBalancerClass:\s*tailscale'
+        $script:TailscaleServiceYml | Should -Not -Match 'tailscale\.com/funnel'
+        $script:ComposeSshYml | Should -Match '\$\{SOVERAIGN_SSH_BIND_ADDRESS:-127\.0\.0\.1\}:\$\{SOVERAIGN_SSH_HOST_PORT:-\$\{SOVERAIGN_SSH_PORT:-2222\}\}:\$\{SOVERAIGN_SSH_PORT:-2222\}'
+        $script:ComposeSshYml | Should -Match 'SYS_CHROOT'
+        $script:ComposeSshYml | Should -Match 'AUDIT_WRITE'
+    }
+
+    It 'renders valid SSH-disabled manifests by default without extra capabilities or unresolved placeholders' {
+        $outDir = Join-Path $TestDrive 'k8s-default'
+        & $script:RenderPs1 -OutputDir $outDir -Namespace 'soveraign-test' -InstanceName 'colleague-01' -TargetArch 'arm64' -ImageVersion '0.1.1'
+        Test-Path -LiteralPath (Join-Path $outDir 'configmap.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $outDir 'soveraign.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $outDir 'local-storage.yml') | Should -BeFalse
+
+        $cm = Get-Content -LiteralPath (Join-Path $outDir 'configmap.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $outDir 'soveraign.yml') -Raw
+        $cm | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $dep | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $cm | Should -Match 'SOVERAIGN_SSH_ENABLED:\s*"false"'
+        $cm | Should -Match 'SOVERAIGN_CODEBELT_SKILLS_ENABLED:\s*"true"'
+        $dep | Should -Match 'image:\s*docker\.io/codebeltnet/soveraign:0\.1\.1'
+        $dep | Should -Not -Match '(?m)^\s*-\s*SYS_CHROOT\b'
+        $dep | Should -Not -Match '(?m)^\s*-\s*AUDIT_WRITE\b'
+    }
+
+    It 'renders SSH-enabled manifests with SYS_CHROOT, AUDIT_WRITE, local storage, and safely quoted values' {
+        $outDir = Join-Path $TestDrive 'k8s-ssh'
+        $pubKeyFile = Join-Path $TestDrive 'operator.pub'
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation' | Set-Content -LiteralPath $pubKeyFile -Encoding utf8NoBOM
+
+        & $script:RenderPs1 `
+            -OutputDir $outDir `
+            -Namespace 'soveraign-test' `
+            -InstanceName 'colleague-ssh' `
+            -TargetArch 'amd64' `
+            -NodeName 'node-01' `
+            -ImageVersion '0.1.1' `
+            -AgentDisplayName 'Digital: Colleague "Test" & Co' `
+            -GitUserName 'Digital Colleague (Bot)' `
+            -GitUserEmail 'colleague@example.invalid' `
+            -EnableSsh `
+            -SshAuthorizedKeysFile $pubKeyFile `
+            -IncludeLocalStorage `
+            -HostDataRoot '/srv/soveraign/colleague-ssh'
+
+        $cm = Get-Content -LiteralPath (Join-Path $outDir 'configmap.yml') -Raw
+        $ls = Get-Content -LiteralPath (Join-Path $outDir 'local-storage.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $outDir 'soveraign.yml') -Raw
+
+        foreach ($doc in @($cm, $ls, $dep)) {
+            $doc | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        }
+        $cm | Should -Match 'SOVERAIGN_SSH_ENABLED:\s*"true"'
+        $cm | Should -Match 'SOVERAIGN_AGENT_DISPLAY_NAME:\s*"Digital: Colleague \\"Test\\" & Co"'
+        $cm | Should -Match 'ssh-ed25519 AAAA'
+        $dep | Should -Match 'SYS_CHROOT'
+        $dep | Should -Match 'AUDIT_WRITE'
+        $dep | Should -Match 'kubernetes\.io/hostname:\s*"node-01"'
+        $ls | Should -Match 'path:\s*"/srv/soveraign/colleague-ssh/home"'
+        $ls | Should -Match 'path:\s*"/srv/soveraign/colleague-ssh/workspace"'
+    }
+
+    It 'renders optional generic and Tailscale Kubernetes SSH Services with explicit network-accessible binding' {
+        $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
+
+        $genericOut = Join-Path $TestDrive 'k8s-svc-generic'
+        & $script:RenderPs1 `
+            -OutputDir $genericOut `
+            -Namespace 'soveraign-test' `
+            -InstanceName 'colleague-lb' `
+            -TargetArch 'amd64' `
+            -ImageVersion '0.1.1' `
+            -EnableSsh `
+            -SshPort 2222 `
+            -SshListenAddress '0.0.0.0' `
+            -SshAuthorizedKeys $pubKey `
+            -IncludeSshService `
+            -SshServiceType 'LoadBalancer' `
+            -SshServicePort 22022 `
+            -SshLoadBalancerClass 'metallb.universe.tf/private'
+
+        Test-Path -LiteralPath (Join-Path $genericOut 'ssh-service.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $genericOut 'ssh-service-tailscale.yml') | Should -BeFalse
+        $svc = Get-Content -LiteralPath (Join-Path $genericOut 'ssh-service.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $genericOut 'soveraign.yml') -Raw
+        $cm = Get-Content -LiteralPath (Join-Path $genericOut 'configmap.yml') -Raw
+        $svc | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $svc | Should -Match 'type:\s*LoadBalancer'
+        $svc | Should -Match 'loadBalancerClass:\s*"metallb\.universe\.tf/private"'
+        $svc | Should -Match 'port:\s*22022'
+        $svc | Should -Match 'targetPort:\s*2222'
+        $dep | Should -Match 'containerPort:\s*2222'
+        $cm | Should -Match 'SOVERAIGN_SSH_LISTEN_ADDRESS:\s*"0\.0\.0\.0"'
+
+        $tsOut = Join-Path $TestDrive 'k8s-svc-tailscale'
+        & $script:RenderPs1 `
+            -OutputDir $tsOut `
+            -Namespace 'soveraign-test' `
+            -InstanceName 'colleague-ts' `
+            -TargetArch 'arm64' `
+            -ImageVersion '0.1.1' `
+            -EnableSsh `
+            -SshListenAddress '0.0.0.0' `
+            -SshAuthorizedKeys $pubKey `
+            -IncludeTailscaleSshService `
+            -TailscaleHostname 'colleague-dev' `
+            -TailscaleTags 'tag:soveraign-ssh'
+
+        Test-Path -LiteralPath (Join-Path $tsOut 'ssh-service-tailscale.yml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $tsOut 'ssh-service.yml') | Should -BeFalse
+        $tsSvc = Get-Content -LiteralPath (Join-Path $tsOut 'ssh-service-tailscale.yml') -Raw
+        $tsSvc | Should -Not -Match '\{\{[A-Z0-9_]+\}\}'
+        $tsSvc | Should -Match 'loadBalancerClass:\s*tailscale'
+        $tsSvc | Should -Match 'tailscale\.com/hostname:\s*"colleague-dev"'
+        $tsSvc | Should -Match 'tailscale\.com/tags:\s*"tag:soveraign-ssh"'
+    }
+
+    It 'rejects invalid parameters, partial Git identity, unsafe Service binding, floating tags, private SSH keys, path traversal, and unresolved placeholders' {
+        $badOut = Join-Path $TestDrive 'k8s-bad'
+        { & $script:RenderPs1 -OutputDir $badOut -Namespace 'UPPER_BAD' } | Should -Throw '*DNS-1123*'
+        { & $script:RenderPs1 -OutputDir $badOut -ImageVersion 'latest' } | Should -Throw '*exact semantic version*'
+        { & $script:RenderPs1 -OutputDir $badOut -GitUserName 'Only Name' } | Should -Throw '*Both GitUserName and GitUserEmail*'
+        { & $script:RenderPs1 -OutputDir $badOut -GitUserEmail 'only@example.invalid' } | Should -Throw '*Both GitUserName and GitUserEmail*'
+        { & $script:RenderPs1 -OutputDir $badOut -IncludeSshService -SshListenAddress '0.0.0.0' } | Should -Throw '*requires -EnableSsh*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService } | Should -Throw '*cannot reach loopback*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeTailscaleSshService -SshListenAddress '127.0.0.1' } | Should -Throw '*cannot reach loopback*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService -IncludeTailscaleSshService -SshListenAddress '0.0.0.0' } | Should -Throw '*mutually exclusive*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService -SshListenAddress '0.0.0.0' -SshServiceType 'ClusterIP' -SshLoadBalancerClass 'lb' } | Should -Throw '*SshLoadBalancerClass*'
+        { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeTailscaleSshService -SshListenAddress '0.0.0.0' -TailscaleTags 'not-a-tag' } | Should -Throw '*Invalid TailscaleTags*'
+        { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys '-----BEGIN OPENSSH PRIVATE KEY-----' } | Should -Throw '*private SSH key*'
+        { & $script:RenderPs1 -OutputDir $badOut -SshAuthorizedKeys 'not-a-valid-key' } | Should -Throw '*Invalid SSH public key*'
+        { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -HostDataRoot '/srv/soveraign/a' } | Should -Throw '*requires -NodeName*'
+        { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/../etc' } | Should -Throw '*Invalid HostDataRoot*'
+        foreach ($root in '/', '//', '///', '/.', '/./', '/srv/./x') {
+            { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot $root } | Should -Throw '*Invalid HostDataRoot*' -Because $root
+        }
+        foreach ($address in '999.999.999.999', '256.1.1.1', '01.2.3.4', '127.1', '1.2.3', 'abc', '1::2::3', '12345::', ':1', '1:2:3:4:5:6:7:8:9', '::ffff:01.2.3.4') {
+            { & $script:RenderPs1 -OutputDir $badOut -SshListenAddress $address } | Should -Throw '*Invalid SshListenAddress*' -Because $address
+        }
+        foreach ($address in '127.5.5.5', '0:0:0:0:0:0:0:1', '0000::0001', '::ffff:127.0.0.1', '::ffff:7f00:1') {
+            { & $script:RenderPs1 -OutputDir $badOut -EnableSsh -IncludeSshService -SshListenAddress $address } | Should -Throw '*cannot reach loopback*' -Because $address
+        }
+        foreach ($quantity in '1e', 'e3', '-1', '1x', '1KiB', '1.5.5') {
+            { & $script:RenderPs1 -OutputDir $badOut -CpuLimit $quantity } | Should -Throw '*Invalid CpuLimit*' -Because $quantity
+        }
+        foreach ($version in '0.1.1-01', '0.1.1-alpha.', '0.1.1-.a', '0.1.1-', '0.1.1-a..b') {
+            { & $script:RenderPs1 -OutputDir $badOut -ImageVersion $version } | Should -Throw '*exact semantic version*' -Because $version
+        }
+        foreach ($class in '.a', 'a.', 'a..b', 'A.b', 'a.-b', "$('a' * 64).b") {
+            { & $script:RenderPs1 -OutputDir $badOut -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/a' -StorageClassName $class } | Should -Throw '*DNS-1123 subdomain*' -Because $class
+        }
+        { & $script:RenderPs1 -OutputDir $badOut -NodeName 'a..b' } | Should -Throw '*DNS-1123 subdomain*'
+        { & $script:RenderPs1 -OutputDir $script:K8sDir } | Should -Throw '*separate from SourceDir*'
+
+        $tamperedSrc = Join-Path $TestDrive 'k8s-tampered-src'
+        Copy-Item -LiteralPath $script:K8sDir -Destination $tamperedSrc -Recurse
+        Add-Content -LiteralPath (Join-Path $tamperedSrc 'configmap.yml') -Value '  EXTRA: {{UNKNOWN_TOKEN}}'
+        { & $script:RenderPs1 -SourceDir $tamperedSrc -OutputDir (Join-Path $TestDrive 'k8s-tampered-out') } | Should -Throw '*Unresolved placeholder*UNKNOWN_TOKEN*'
+    }
+
+    It 'accepts IPv6 listen addresses, exponent quantities, SemVer prereleases, dotted StorageClass names, and normalizes HostDataRoot' {
+        $outDir = Join-Path $TestDrive 'k8s-valid-forms'
+        & $script:RenderPs1 `
+            -OutputDir $outDir `
+            -ImageVersion '0.1.1-rc.1' `
+            -SshListenAddress '::' `
+            -CpuLimit '1.5e3' `
+            -MemoryLimit '1e9' `
+            -IncludeLocalStorage `
+            -NodeName 'worker-01.example.internal' `
+            -HostDataRoot '/srv/soveraign/a//' `
+            -StorageClassName 'nfs.csi.k8s.io'
+
+        $cm = Get-Content -LiteralPath (Join-Path $outDir 'configmap.yml') -Raw
+        $dep = Get-Content -LiteralPath (Join-Path $outDir 'soveraign.yml') -Raw
+        $ls = Get-Content -LiteralPath (Join-Path $outDir 'local-storage.yml') -Raw
+        $cm | Should -Match 'SOVERAIGN_SSH_LISTEN_ADDRESS:\s*"::"'
+        $dep | Should -Match 'image:\s*docker\.io/codebeltnet/soveraign:0\.1\.1-rc\.1'
+        $ls | Should -Match 'storageClassName:\s*"nfs\.csi\.k8s\.io"'
+        $ls | Should -Match 'path:\s*"/srv/soveraign/a/home"'
+
+        foreach ($quantity in '1n', '250000000n', '1u', '500000u', '500m', '1k') {
+            & $script:RenderPs1 -OutputDir (Join-Path $TestDrive 'k8s-valid-quantity') -CpuRequest $quantity | Out-Null
+            (Get-Content -LiteralPath (Join-Path $TestDrive 'k8s-valid-quantity/soveraign.yml') -Raw) | Should -Match ('cpu:\s*"{0}"' -f [regex]::Escape($quantity)) -Because $quantity
+        }
+
+        foreach ($address in '0.0.0.0', '::', '::2', '::ffff:10.0.0.1', '2001:db8::1', '1::1.2.3.4') {
+            & $script:RenderPs1 -OutputDir (Join-Path $TestDrive 'k8s-valid-listen') -EnableSsh -IncludeSshService -SshListenAddress $address | Out-Null
+        }
+    }
+
+    It 'removes only stale renderer-managed manifests from a reused OutputDir and leaves unrelated files intact' {
+        $outDir = Join-Path $TestDrive 'k8s-reused'
+        $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -SshAuthorizedKeys $pubKey -IncludeSshService -IncludeLocalStorage -NodeName 'n1' -HostDataRoot '/srv/a'
+        Set-Content -LiteralPath (Join-Path $outDir 'ssh-service-tailscale.yml') -Value 'stale'
+        Set-Content -LiteralPath (Join-Path $outDir 'operator-notes.txt') -Value 'keep'
+
+        $preexisting = @('configmap.yml', 'local-storage.yml', 'operator-notes.txt', 'soveraign.yml', 'ssh-service-tailscale.yml', 'ssh-service.yml')
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | ForEach-Object Name | Sort-Object) | Should -Be $preexisting
+        $preexistingHashes = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object Hash)
+
+        # A failed render must not remove, alter, or leave staged files behind.
+        { & $script:RenderPs1 -OutputDir $outDir -ImageVersion '0.1.1-01' } | Should -Throw '*exact semantic version*'
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | ForEach-Object Name | Sort-Object) | Should -Be $preexisting
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object Hash) | Should -Be $preexistingHashes
+
+        & $script:RenderPs1 -OutputDir $outDir
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+    }
+
+    It 'keeps every existing file when staging a rendered manifest fails' {
+        $outDir = Join-Path $TestDrive 'k8s-staging-failure'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        # The renderer runs in this process, so a directory squatting on the staged path of
+        # soveraign.yml (written after configmap.yml) makes that staged write fail.
+        New-Item -ItemType Directory -Path (Join-Path $outDir ".soveraign.yml.$PID.tmp") -Force | Out-Null
+
+        { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+    }
+
+    It 'rejects destination directories without modifying existing files or moving staged files inside them' {
+        $outDir = Join-Path $TestDrive 'k8s-dest-dir'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        Remove-Item -LiteralPath (Join-Path $outDir 'soveraign.yml') -Force
+        New-Item -ItemType Directory -Path (Join-Path $outDir 'soveraign.yml') -Force | Out-Null
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw '*is a directory*'
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+        @(Get-ChildItem -LiteralPath (Join-Path $outDir 'soveraign.yml') -Force) | Should -BeNullOrEmpty
+    }
+
+    It 'rolls back already-committed manifests when a later commit step fails' -Skip:(-not $IsWindows) {
+        $outDir = Join-Path $TestDrive 'k8s-commit-rollback'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        # Hold a read-share handle on soveraign.yml so backup copy succeeds, configmap.yml commits,
+        # and then replacing soveraign.yml fails, forcing rollback of configmap.yml.
+        $lock = [System.IO.File]::Open((Join-Path $outDir 'soveraign.yml'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw '*Previous files were restored*'
+        }
+        finally {
+            $lock.Dispose()
+        }
+
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+    }
+
+    It 'keeps the Bash renderer behaviourally equivalent to the PowerShell renderer' -Skip:(-not ($IsLinux -or $IsMacOS)) {
+        $renderSh = Join-Path $script:K8sDir 'render-manifests.sh'
+        $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
+
+        $shOut = Join-Path $TestDrive 'parity-sh'
+        $psOut = Join-Path $TestDrive 'parity-ps'
+        & bash $renderSh --output-dir $shOut --enable-ssh --ssh-authorized-keys $pubKey --ssh-listen-address '::' --include-tailscale-ssh-service `
+            --include-local-storage --node-name 'n1.example.com' --host-data-root '/srv/a//' --storage-class 'nfs.csi.k8s.io' --cpu-limit '1.5e3' --image-version '0.1.1-rc.1' | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        & $script:RenderPs1 -OutputDir $psOut -EnableSsh -SshAuthorizedKeys $pubKey -SshListenAddress '::' -IncludeTailscaleSshService `
+            -IncludeLocalStorage -NodeName 'n1.example.com' -HostDataRoot '/srv/a//' -StorageClassName 'nfs.csi.k8s.io' -CpuLimit '1.5e3' -ImageVersion '0.1.1-rc.1' | Out-Null
+        foreach ($name in 'configmap.yml', 'local-storage.yml', 'soveraign.yml', 'ssh-service-tailscale.yml') {
+            (Get-Content -LiteralPath (Join-Path $shOut $name) -Raw) | Should -BeExactly (Get-Content -LiteralPath (Join-Path $psOut $name) -Raw) -Because $name
+        }
+
+        # Stale managed manifests are removed from a reused output directory; unrelated files are kept.
+        Set-Content -LiteralPath (Join-Path $shOut 'operator-notes.txt') -Value 'keep'
+        & bash $renderSh --output-dir $shOut | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        @(Get-ChildItem -LiteralPath $shOut -File -Force | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+
+        # Decimal SI suffixes n and u are valid Kubernetes quantities in both renderers.
+        foreach ($quantity in '1n', '1u') {
+            $shQ = Join-Path $TestDrive "parity-sh-$quantity"
+            $psQ = Join-Path $TestDrive "parity-ps-$quantity"
+            & bash $renderSh --output-dir $shQ --cpu-request $quantity | Out-Null
+            $LASTEXITCODE | Should -Be 0 -Because $quantity
+            & $script:RenderPs1 -OutputDir $psQ -CpuRequest $quantity | Out-Null
+            (Get-Content -LiteralPath (Join-Path $shQ 'soveraign.yml') -Raw) | Should -BeExactly (Get-Content -LiteralPath (Join-Path $psQ 'soveraign.yml') -Raw) -Because $quantity
+        }
+
+        # A failed staged write (read-only output directory; root bypasses this, so skip there)
+        # leaves every existing file unchanged instead of deleting stale manifests first.
+        if ((& id -u) -ne '0') {
+            $shFail = Join-Path $TestDrive 'parity-sh-staging-failure'
+            & bash $renderSh --output-dir $shFail --enable-ssh --ssh-listen-address '0.0.0.0' --include-ssh-service | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $before = @(Get-ChildItem -LiteralPath $shFail -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f $_.Path, $_.Hash })
+            & bash -c 'chmod a-w "$1" && bash "$2" --output-dir "$1" 2>/dev/null; status=$?; chmod u+w "$1"; exit $status' _ $shFail $renderSh | Out-Null
+            $LASTEXITCODE | Should -Not -Be 0
+            @(Get-ChildItem -LiteralPath $shFail -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f $_.Path, $_.Hash }) | Should -Be $before
+        }
+
+        # An existing directory at a destination manifest path must fail fast without modifying
+        # earlier manifests or moving staged files inside the directory.
+        $shDirDst = Join-Path $TestDrive 'parity-sh-dest-dir'
+        & bash $renderSh --output-dir $shDirDst --enable-ssh --ssh-listen-address '0.0.0.0' --include-ssh-service | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        Remove-Item -LiteralPath (Join-Path $shDirDst 'soveraign.yml') -Force
+        New-Item -ItemType Directory -Path (Join-Path $shDirDst 'soveraign.yml') -Force | Out-Null
+        $beforeDirDst = @(Get-ChildItem -LiteralPath $shDirDst -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+        & bash $renderSh --output-dir $shDirDst 2>$null | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        @(Get-ChildItem -LiteralPath $shDirDst -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $beforeDirDst
+        @(Get-ChildItem -LiteralPath (Join-Path $shDirDst 'soveraign.yml') -Force) | Should -BeNullOrEmpty
+
+        # A mid-commit mv failure after configmap.yml is replaced must roll back configmap.yml,
+        # keep stale manifests intact, and leave no temporary or backup files behind.
+        $shRollback = Join-Path $TestDrive 'parity-sh-commit-rollback'
+        & bash $renderSh --output-dir $shRollback --enable-ssh --ssh-listen-address '0.0.0.0' --include-ssh-service | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $beforeRollback = @(Get-ChildItem -LiteralPath $shRollback -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        $fakeBin = Join-Path $TestDrive 'parity-sh-fake-bin'
+        New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+        $realMv = (& bash -c 'command -v mv').Trim()
+        $mvWrapper = @"
+#!/usr/bin/env bash
+for arg in "`$@"; do
+    case "`$arg" in
+        *.soveraign.yml.*.tmp) exit 1 ;;
+    esac
+done
+exec "$realMv" "`$@"
+"@
+        [System.IO.File]::WriteAllText((Join-Path $fakeBin 'mv'), ($mvWrapper -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+        & chmod +x (Join-Path $fakeBin 'mv')
+
+        & bash -c 'PATH="$1:$PATH" bash "$2" --output-dir "$3" 2>/dev/null' _ $fakeBin $renderSh $shRollback | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        @(Get-ChildItem -LiteralPath $shRollback -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $beforeRollback
+
+        # Mid-commit mv failure on a fresh output directory must remove newly committed files too.
+        $shRollbackNew = Join-Path $TestDrive 'parity-sh-commit-rollback-new'
+        & bash -c 'PATH="$1:$PATH" bash "$2" --output-dir "$3" 2>/dev/null' _ $fakeBin $renderSh $shRollbackNew | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        @(Get-ChildItem -LiteralPath $shRollbackNew -Force) | Should -BeNullOrEmpty
+
+        $rejected = @(
+            @('--ssh-listen-address', '999.999.999.999'),
+            @('--ssh-listen-address', '127.1'),
+            @('--ssh-listen-address', '1::2::3'),
+            @('--enable-ssh', '--include-ssh-service', '--ssh-listen-address', '0:0:0:0:0:0:0:1'),
+            @('--enable-ssh', '--include-ssh-service', '--ssh-listen-address', '::ffff:127.0.0.1'),
+            @('--include-local-storage', '--node-name', 'n1', '--host-data-root', '//'),
+            @('--include-local-storage', '--node-name', 'n1', '--host-data-root', '/srv/a', '--storage-class', 'a..b'),
+            @('--cpu-limit', '1e'),
+            @('--image-version', '0.1.1-01'),
+            @('--image-version', '0.1.1-alpha.')
+        )
+        foreach ($arguments in $rejected) {
+            & bash $renderSh --output-dir (Join-Path $TestDrive 'parity-bad') @arguments 2>$null | Out-Null
+            $LASTEXITCODE | Should -Not -Be 0 -Because ($arguments -join ' ')
+        }
+    }
+
+    It 'documents all five remote connectivity patterns and replacement session boundaries in docs/remote-connectivity.md' {
+        $connDoc = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/remote-connectivity.md') -Raw
+        $connDoc | Should -Match 'kubectl port-forward'
+        $connDoc | Should -Match 'LoadBalancer'
+        $connDoc | Should -Match 'WireGuard'
+        $connDoc | Should -Match 'Tailscale'
+        $connDoc | Should -Match 'Never enable Tailscale Funnel'
+        $connDoc | Should -Match 'Orca'
+        $connDoc | Should -Match 'Existing live SSH sessions do not survive Pod or container replacement'
     }
 }
 
