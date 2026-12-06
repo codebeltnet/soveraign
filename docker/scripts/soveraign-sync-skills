@@ -320,6 +320,72 @@ read_state_managed_skills() {
     fi
 }
 
+# Normalize a repository URL for provenance matching (strip trailing slashes and optional .git).
+# Lowercases http(s) URLs; preserves case for local filesystem paths.
+normalize_repo_url() {
+    local url="${1:-}"
+    while [[ "${url}" == */ ]]; do
+        url="${url%/}"
+    done
+    url="${url%.git}"
+    if [[ "${url}" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; then
+        printf '%s\n' "${url,,}"
+    else
+        printf '%s\n' "${url}"
+    fi
+}
+
+# Read skill names previously installed from the same upstream repository via the
+# `skills` CLI lockfile (~/.agents/.skill-lock.json). Used only during initial
+# v0.1.1 adoption when skills-state.json has no managed skills yet so pre-existing
+# Codebelt Agentic installations upgrade cleanly while third-party and custom skills
+# remain untouched.
+read_adoptable_lockfile_skills() {
+    local repo_url="$1"
+    local lockfile="${HOME}/.agents/.skill-lock.json"
+    [[ -f "${lockfile}" ]] || return 0
+
+    local norm_repo github_slug=""
+    norm_repo="$(normalize_repo_url "${repo_url}")"
+    if [[ "${norm_repo}" =~ ^https?://github\.com/([^/]+/[^/]+)$ ]]; then
+        github_slug="${BASH_REMATCH[1]}"
+    fi
+
+    jq -r --arg norm_repo "${norm_repo}" --arg gh_slug "${github_slug}" '
+        def norm:
+            (. // "")
+            | sub("/+$"; "")
+            | sub("\\.git$"; "")
+            | if test("^https?://"; "i") then ascii_downcase else . end;
+        select((.skills | type) == "object")
+        | .skills
+        | to_entries[]
+        | select(.value | type == "object")
+        | select(
+            ((.value.sourceUrl | norm) != "" and (.value.sourceUrl | norm) == $norm_repo)
+            or (
+                $gh_slug != ""
+                and ((.value.sourceType // "") == "github")
+                and (((.value.source // "") | sub("/+$"; "") | sub("\\.git$"; "") | ascii_downcase) == $gh_slug)
+            )
+          )
+        | .key
+    ' "${lockfile}" 2>/dev/null | LC_ALL=C sort || true
+}
+
+# Succeeds when link_path is a symlink resolving to canonical ~/.agents/skills/<skill_name>
+# (handling both absolute symlinks created by Soveraign and relative symlinks created by
+# the `skills` CLI such as ../../.agents/skills/<skill_name>).
+symlink_targets_canonical_skill() {
+    local link_path="$1"
+    local skill_name="$2"
+    [[ -L "${link_path}" ]] || return 1
+    local expected resolved
+    expected="$(readlink -m "${CANONICAL_SKILLS_DIR}/${skill_name}" 2>/dev/null || true)"
+    resolved="$(readlink -m "${link_path}" 2>/dev/null || true)"
+    [[ -n "${expected}" && "${resolved}" == "${expected}" ]]
+}
+
 write_state_atomic() {
     # Every step is checked explicitly: callers use `write_state_atomic ... || ...`,
     # which disables errexit inside this function, so an unchecked failed or partial
@@ -432,10 +498,10 @@ reconcile_runtime_links() {
             [[ -d "${src_path}" ]] || continue
 
             if [[ -L "${dst_path}" ]]; then
-                link_target="$(readlink "${dst_path}" 2>/dev/null || true)"
-                if [[ "${link_target}" == "${src_path}" ]]; then
+                if symlink_targets_canonical_skill "${dst_path}" "${skill}"; then
                     managed_links+=("${dst_path}")
                 else
+                    link_target="$(readlink "${dst_path}" 2>/dev/null || true)"
                     echo "WARNING: Preserving existing unmanaged symlink '${dst_path}' -> '${link_target}' in ${rt} skills directory." >&2
                 fi
             elif [[ -e "${dst_path}" ]]; then
@@ -449,9 +515,8 @@ reconcile_runtime_links() {
         # Remove stale Soveraign-owned symlinks pointing to pruned canonical skills.
         for dst_path in "${target_dir}"/*; do
             [[ -L "${dst_path}" ]] || continue
-            link_target="$(readlink "${dst_path}" 2>/dev/null || true)"
             link_name="$(basename "${dst_path}")"
-            if [[ "${link_target}" == "${CANONICAL_SKILLS_DIR}/${link_name}" && ! -d "${link_target}" ]]; then
+            if symlink_targets_canonical_skill "${dst_path}" "${link_name}" && [[ ! -d "${CANONICAL_SKILLS_DIR}/${link_name}" ]]; then
                 if [[ "${has_managed_links_field}" == "false" || -n "${prev_managed_links[${dst_path}]+set}" ]]; then
                     rm -f "${dst_path}" || return 1
                 fi
@@ -843,6 +908,9 @@ sync_skills() {
     local -a effective_managed_skills=()
     local -a pruned_skills=()
     mapfile -t previous_managed < <(read_state_managed_skills)
+    if [[ "${#previous_managed[@]}" -eq 0 ]]; then
+        mapfile -t previous_managed < <(read_adoptable_lockfile_skills "${repo_url}")
+    fi
     local prev_skill found m_skill dst_check
     for prev_skill in "${previous_managed[@]}"; do
         [[ -n "${prev_skill}" ]] || continue
@@ -850,7 +918,7 @@ sync_skills() {
     done
 
     local -a runtime_target_dirs=()
-    local rt_line rt_target_dir rt_dir rt_check rt_link colliding_path
+    local rt_line rt_target_dir rt_dir rt_check colliding_path
     while IFS= read -r rt_line; do
         [[ -n "${rt_line}" ]] || continue
         rt_target_dir="${rt_line#*|}"
@@ -869,8 +937,7 @@ sync_skills() {
                 for rt_dir in "${runtime_target_dirs[@]}"; do
                     rt_check="${rt_dir}/${skill_name}"
                     if [[ -L "${rt_check}" ]]; then
-                        rt_link="$(readlink "${rt_check}" 2>/dev/null || true)"
-                        if [[ "${rt_link}" != "${CANONICAL_SKILLS_DIR}/${skill_name}" ]]; then
+                        if ! symlink_targets_canonical_skill "${rt_check}" "${skill_name}"; then
                             colliding_path="${rt_check}"
                             break
                         fi
@@ -1085,7 +1152,7 @@ sync_skills() {
         if [[ "${reconciled}" == "true" ]]; then
             # Clean up any runtime symlinks created during the failed transaction for
             # newly added skills that were just rolled back from canonical storage.
-            local rb_line rb_target_dir rb_skill rb_dst rb_link
+            local rb_line rb_target_dir rb_skill rb_dst
             while IFS= read -r rb_line; do
                 [[ -n "${rb_line}" ]] || continue
                 rb_target_dir="${rb_line#*|}"
@@ -1094,8 +1161,7 @@ sync_skills() {
                     [[ -z "${prev_managed_map[${rb_skill}]+set}" ]] || continue
                     rb_dst="${rb_target_dir}/${rb_skill}"
                     if [[ -L "${rb_dst}" ]]; then
-                        rb_link="$(readlink "${rb_dst}" 2>/dev/null || true)"
-                        if [[ "${rb_link}" == "${CANONICAL_SKILLS_DIR}/${rb_skill}" && ! -d "${rb_link}" ]]; then
+                        if symlink_targets_canonical_skill "${rb_dst}" "${rb_skill}" && [[ ! -d "${CANONICAL_SKILLS_DIR}/${rb_skill}" ]]; then
                             rm -f "${rb_dst}" || true
                         fi
                     fi
