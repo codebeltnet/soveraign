@@ -1941,7 +1941,8 @@ function Invoke-SoveraignSplit {
         Copy-Item -LiteralPath (Join-Path $OutDir $name) -Destination (Join-Path $AssetsDir $name)
     }
     Write-SoveraignJsonFile -InputObject $record -Path (Join-Path $AssetsDir $script:ReleaseRecordName)
-    Write-Information -MessageData "Prepared $(@($record['pieces']).Count) OCI archive piece(s), $(@($record['kubernetesAssets']).Count) Kubernetes release asset(s), and $(@($record['composeAssets']).Count) Compose release asset(s) in '$AssetsDir'." -InformationAction Continue
+    $informationAction = if ($PSBoundParameters.ContainsKey('InformationAction')) { $InformationPreference } else { 'Continue' }
+    Write-Information -MessageData "Prepared $(@($record['pieces']).Count) OCI archive piece(s), $(@($record['kubernetesAssets']).Count) Kubernetes release asset(s), and $(@($record['composeAssets']).Count) Compose release asset(s) in '$AssetsDir'." -InformationAction $informationAction
     $record
 }
 

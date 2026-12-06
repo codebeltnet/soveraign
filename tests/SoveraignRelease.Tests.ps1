@@ -975,7 +975,9 @@ Describe 'Tagged release lifecycle' {
 
         It 'accepts legacy v0.1.0 release records without kubernetesAssets or composeAssets and rejects malformed deployment asset inventories' {
             $null = Invoke-SoveraignAssemble -Tag 'v0.1.0' -InputsDir $script:Inputs -OutDir $script:Out -Revision $script:Rev -RunId '777' -RunAttempt '1'
-            $split = Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir (Join-Path $script:Out 'assets') -PartSizeBytes 4096
+            $infoRecords = $null
+            $split = Invoke-SoveraignSplit -OutDir $script:Out -AssetsDir (Join-Path $script:Out 'assets') -PartSizeBytes 4096 -InformationAction SilentlyContinue -InformationVariable infoRecords
+            @($infoRecords).Count | Should -Be 1
 
             $legacy = ConvertFrom-Json (ConvertTo-Json $split -Depth 32) -AsHashtable
             $legacy.Remove('kubernetesAssets')
