@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -41,6 +41,7 @@ $cSshNet1 = "soveraign-smoke-sshnet1-$runId"
 $cSshNet2 = "soveraign-smoke-sshnet2-$runId"
 $cSshLegacy = "soveraign-smoke-sshl-$runId"
 $cSshBad = "soveraign-smoke-sshb-$runId"
+$cSshOffline = "soveraign-smoke-sshoff-$runId"
 $cUpgrade = "soveraign-smoke-upg-$runId"
 $cRestore = "soveraign-smoke-rst-$runId"
 $cRootMount = "soveraign-smoke-rootmnt-$runId"
@@ -162,10 +163,10 @@ echo CLEAN
         $ImageTag
     )
 
-    # Wait for initial container startup (including initial Codebelt Agentic skills sync into empty persistent home)
+    # Wait for initial container startup (including decoupled initial Codebelt Agentic skills sync into empty persistent home)
     $ready = $false
     for ($i = 0; $i -lt 45; $i++) {
-        $probe = & docker exec $c1 bash -lc 'test -f "$HOME/.config/soveraign/identity.env" && test -f "$HOME/.config/soveraign/skills-state.json" && echo READY' 2>$null
+        $probe = & docker exec $c1 bash -lc 'test -f "$HOME/.config/soveraign/identity.env" && soveraign-sync-skills verify >/dev/null 2>&1 && echo READY' 2>$null
         if (($probe -join "`n") -match 'READY') {
             $ready = $true
             break
@@ -927,6 +928,63 @@ test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V3"
 grep -Fq '# Agent Smith v3' "$MOCK_HOME/.agents/skills/agent-smith/SKILL.md"
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
+# 8. Unmanaged canonical skill collision and unmanaged runtime symlink are preserved untouched
+mkdir -p "$MOCK_HOME/.agents/skills/colliding-skill" "$WORK_TMP/op-rt-skill"
+printf -- '---\nname: colliding-skill\ndescription: Operator skill\n---\n# Operator Owned\n' > "$MOCK_HOME/.agents/skills/colliding-skill/SKILL.md"
+printf -- '---\nname: op-target\ndescription: Operator target\n---\n# Operator Symlink Target\n' > "$WORK_TMP/op-rt-skill/SKILL.md"
+mkdir -p "$UPSTREAM/skills/colliding-skill"
+printf -- '---\nname: colliding-skill\ndescription: Upstream colliding skill\n---\n# Upstream Version\n' > "$UPSTREAM/skills/colliding-skill/SKILL.md"
+git -C "$UPSTREAM" add -A
+git -C "$UPSTREAM" commit -m "v4-collision" >/dev/null
+SHA_V4="$(git -C "$UPSTREAM" rev-parse HEAD)"
+
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills refresh >/dev/null 2>&1
+test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V4"
+grep -Fq '# Operator Owned' "$MOCK_HOME/.agents/skills/colliding-skill/SKILL.md"
+! jq -e '.managedSkills | has("colliding-skill")' "$STATE_JSON" >/dev/null
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
+# Verify unmanaged runtime symlink pointing outside ~/.agents/skills is preserved by reconcile
+mkdir -p "$MOCK_HOME/.copilot/skills"
+rm -f "$MOCK_HOME/.copilot/skills/brand-new-skill"
+ln -s "$WORK_TMP/op-rt-skill" "$MOCK_HOME/.copilot/skills/brand-new-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null 2>&1
+test "$(readlink "$MOCK_HOME/.copilot/skills/brand-new-skill")" = "$WORK_TMP/op-rt-skill"
+rm -f "$MOCK_HOME/.copilot/skills/brand-new-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null
+
+# 9. Post-commit verification failure (e.g., runtime-local non-symlink copy diverging on upstream update)
+#    rolls back canonical skills, state file, and runtime links to last known-good revision
+rm -f "$MOCK_HOME/.claude/skills/sample-skill"
+cp -a "$MOCK_HOME/.agents/skills/sample-skill" "$MOCK_HOME/.claude/skills/sample-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
+printf '# Sample v5\n' >> "$UPSTREAM/skills/sample-skill/SKILL.md"
+mkdir -p "$UPSTREAM/skills/rolled-back-skill"
+printf -- '---\nname: rolled-back-skill\ndescription: Should roll back\n---\n# Rolled Back\n' > "$UPSTREAM/skills/rolled-back-skill/SKILL.md"
+git -C "$UPSTREAM" add -A
+git -C "$UPSTREAM" commit -m "v5-verify-rollback" >/dev/null
+
+if HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills refresh >/dev/null 2>&1; then
+    echo "UNEXPECTED_VERIFY_ROLLBACK_SUCCESS" >&2
+    exit 1
+fi
+test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V4"
+test "$(jq -r '.lastStatus' "$STATE_JSON")" = "failed"
+! grep -Fq '# Sample v5' "$MOCK_HOME/.agents/skills/sample-skill/SKILL.md"
+test ! -e "$MOCK_HOME/.agents/skills/rolled-back-skill"
+test ! -e "$MOCK_HOME/.claude/skills/rolled-back-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+rm -rf "$MOCK_HOME/.claude/skills/sample-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null
+
+# 10. Offline --initial reconciles a newly installed runtime without contacting upstream
+rm -rf "$MOCK_HOME/.config/opencode/skills"
+mkdir -p "$MOCK_HOME/.config/opencode"
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$WORK_TMP/unreachable-offline-repo" SOVERAIGN_SKILLS_MAX_RETRIES=0 soveraign-sync-skills sync --initial >/dev/null
+test -L "$MOCK_HOME/.config/opencode/skills/agent-smith"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
 echo "SKILLS_LIFECYCLE_OK"
 '@
     $skillsLifeOut = (Invoke-ContainerBash -ContainerName $c2 -Script $skillsLifecycleScript) -join "`n"
@@ -1197,6 +1255,29 @@ echo "SSH_REPLACEMENT_OK"
     $badSshOut = & docker run --name $cSshBad -e SOVERAIGN_SSH_ENABLED=true -e SOVERAIGN_SSH_PORT=99999 -e SOVERAIGN_CODEBELT_SKILLS_ENABLED=false $ImageTag 2>&1
     Assert-Condition ($LASTEXITCODE -ne 0 -and (($badSshOut -join "`n") -match 'Invalid SOVERAIGN_SSH_PORT')) 'SSH startup configuration failures propagate transparently with non-zero exit code'
 
+    # Decoupled initial skills provisioning: SSH must become available promptly even when upstream skills repo is unreachable
+    $null = Invoke-CheckedDocker @(
+        'run', '-d',
+        '--name', $cSshOffline,
+        '--network', 'none',
+        '--cap-add', 'SYS_CHROOT',
+        '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_SSH_ENABLED=true',
+        '-e', 'SOVERAIGN_SSH_PORT=2222',
+        '-e', 'SOVERAIGN_SSH_LISTEN_ADDRESS=127.0.0.1',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=true',
+        '-e', 'SOVERAIGN_SKILLS_REPO=https://192.0.2.1/unreachable.git',
+        '-e', 'SOVERAIGN_SKILLS_NETWORK_TIMEOUT_SECONDS=60',
+        $ImageTag
+    )
+    $sshOfflineReady = $false
+    for ($i = 0; $i -lt 10; $i++) {
+        $listen = & docker exec $cSshOffline bash -lc 'ss -ltn | grep -q "127\.0\.0\.1:2222" && echo LISTENING' 2>$null
+        if (($listen -join "`n") -match 'LISTENING') { $sshOfflineReady = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    Assert-Condition $sshOfflineReady 'SSH becomes available promptly on an empty home even when initial skills provisioning cannot reach upstream'
+
     # 14e-2. Explicit network-accessible SSH listener (0.0.0.0 on custom port 2224) over private network + post-replacement reconnection
     $null = Invoke-CheckedDocker @('network', 'create', $sshNetName)
     $null = Invoke-CheckedDocker @('volume', 'create', $sshNetHomeVol)
@@ -1354,16 +1435,17 @@ echo RESTORED_OK
     $rstCheck = (Invoke-CheckedDocker @('exec', $cRestore, 'bash', '-lc', 'set -e; test "$(stat -c %u:%g /home/agent /workspace | tr "\n" " ")" = "1000:1000 1000:1000 "; test "$(sudo -n stat -c %u:%g:%a /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key)" = "0:0:600"; grep -Fq "pilot-synth" /home/agent/.config/gh/hosts.yml; grep -Fq "pilot-repo-file" /workspace/pilot-org/pilot-repo/README.md; echo ISOLATED_RESTORE_OK')) -join "`n"
     Assert-Condition ($rstCheck -match 'ISOLATED_RESTORE_OK') 'Isolated restoration boots cleanly with 1000:1000 home/workspace ownership and 0600 root SSH host keys intact'
 
-    # Non-privileged root-owned PVC mountpoint initialization (simulating fresh Kubernetes ext4 PVC without privileged initContainer)
+    # Non-privileged root-owned PVC/emptyDir mountpoint initialization (simulating fresh Kubernetes mounts without privileged initContainer)
     $rootMntOut = (Invoke-CheckedDocker @(
         'run', '--rm',
         '--name', $cRootMount,
         '--tmpfs', '/home/agent:uid=0,gid=0,mode=0755',
         '--tmpfs', '/workspace:uid=0,gid=0,mode=0755',
+        '--tmpfs', '/home/agent/.cache:uid=0,gid=0,mode=0755',
         '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
-        $ImageTag, 'bash', '-lc', 'set -e; test "$(stat -c %u:%g /home/agent /workspace | tr "\n" " ")" = "1000:1000 1000:1000 "; test -f /home/agent/.config/soveraign/identity.env; touch /workspace/writable-ok; echo ROOT_PVC_INIT_OK'
+        $ImageTag, 'bash', '-lc', 'set -e; test "$(stat -c %u:%g /home/agent /workspace /home/agent/.cache | tr "\n" " ")" = "1000:1000 1000:1000 1000:1000 "; test -f /home/agent/.config/soveraign/identity.env; touch /workspace/writable-ok /home/agent/.cache/writable-ok; echo ROOT_PVC_INIT_OK'
     )) -join "`n"
-    Assert-Condition ($rootMntOut -match 'ROOT_PVC_INIT_OK') 'Entrypoint initializes root-owned empty persistent mounts to 1000:1000 without privileged init containers'
+    Assert-Condition ($rootMntOut -match 'ROOT_PVC_INIT_OK') 'Entrypoint initializes root-owned empty persistent home, workspace, and cache mounts to 1000:1000 without privileged init containers'
 
     # 14g. Docker Compose deployment parity (named volumes, configurable SSH host port & loopback bind, Git identity + bot alias, replacement persistence)
     $composePort = Get-Random -Minimum 24000 -Maximum 39000
@@ -1458,7 +1540,7 @@ finally {
         Remove-Item -LiteralPath $composeEnvFile -Force -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath $composeSshKeyFile, $composeKnownHostsFile -Force -ErrorAction SilentlyContinue
-    & docker rm -f $c1 $c2 $cSsh1 $cSsh2 $cSshNet1 $cSshNet2 $cSshLegacy $cSshBad $cUpgrade $cRestore $cRootMount 2>$null | Out-Null
+    & docker rm -f $c1 $c2 $cSsh1 $cSsh2 $cSshNet1 $cSshNet2 $cSshLegacy $cSshBad $cSshOffline $cUpgrade $cRestore $cRootMount 2>$null | Out-Null
     & docker rm -f $cNetProbe 2>$null | Out-Null
     & docker network rm $sshNetName 2>$null | Out-Null
     & docker volume rm -f $homeVol $workVol $sshHomeVol $sshWorkVol $sshNetHomeVol $sshNetWorkVol $legacyHomeVol $upgradeHomeVol $upgradeWorkVol $restoreHomeVol $restoreWorkVol $gitTestVol 2>$null | Out-Null
