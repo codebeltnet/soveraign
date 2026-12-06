@@ -487,7 +487,8 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
 
     It 'keeps every existing file when staging a rendered manifest fails' {
         $outDir = Join-Path $TestDrive 'k8s-staging-failure'
-        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        $renderOut = & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService
+        ($renderOut -join "`n") | Should -Match 'Rendered 3 Kubernetes manifest'
         $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
 
         # The renderer runs in this process, so a directory squatting on the staged path of
@@ -496,6 +497,24 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
 
         { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw
         @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+    }
+
+    It 'refuses pre-existing staging or backup files and preserves existing recovery copies' {
+        $outDir = Join-Path $TestDrive 'k8s-existing-temp'
+        & $script:RenderPs1 -OutputDir $outDir | Out-Null
+        $existingBak = Join-Path $outDir ".soveraign.yml.$PID.bak"
+        Set-Content -LiteralPath $existingBak -Value 'precious-recovery-copy' -NoNewline
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw '*already exists*'
+        (Get-Content -LiteralPath $existingBak -Raw) | Should -BeExactly 'precious-recovery-copy'
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+
+        Remove-Item -LiteralPath $existingBak -Force
+        $existingTmp = Join-Path $outDir ".configmap.yml.$PID.tmp"
+        Set-Content -LiteralPath $existingTmp -Value 'preexisting-tmp' -NoNewline
+        { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw '*already exists*'
+        (Get-Content -LiteralPath $existingTmp -Raw) | Should -BeExactly 'preexisting-tmp'
     }
 
     It 'rejects destination directories without modifying existing files or moving staged files inside them' {
@@ -615,6 +634,26 @@ exec "$realMv" "`$@"
         & bash -c 'PATH="$1:$PATH" bash "$2" --output-dir "$3" 2>/dev/null' _ $fakeBin $renderSh $shRollbackNew | Out-Null
         $LASTEXITCODE | Should -Not -Be 0
         @(Get-ChildItem -LiteralPath $shRollbackNew -Force) | Should -BeNullOrEmpty
+
+        # Unreadable existing manifest in a writable output directory succeeds via rename-based backup.
+        if ((& id -u) -ne '0') {
+            $shUnreadable = Join-Path $TestDrive 'parity-sh-unreadable'
+            & bash $renderSh --output-dir $shUnreadable | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            & chmod 000 (Join-Path $shUnreadable 'soveraign.yml')
+            & bash $renderSh --output-dir $shUnreadable --instance-name 'agent-rerender' | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            (Get-Content -LiteralPath (Join-Path $shUnreadable 'soveraign.yml') -Raw) | Should -Match 'name:\s*agent-rerender'
+        }
+
+        # Pre-existing staging symlink must be refused without following it outside --output-dir.
+        $shSymlinkOut = Join-Path $TestDrive 'parity-sh-symlink'
+        $outsideTarget = Join-Path $TestDrive 'outside-target.txt'
+        Set-Content -LiteralPath $outsideTarget -Value 'do-not-overwrite' -NoNewline
+        New-Item -ItemType Directory -Path $shSymlinkOut -Force | Out-Null
+        & bash -c 'ln -s "$1" "$2/.configmap.yml.$$.tmp" && exec bash "$3" --output-dir "$2" 2>/dev/null' _ $outsideTarget $shSymlinkOut $renderSh | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        (Get-Content -LiteralPath $outsideTarget -Raw) | Should -BeExactly 'do-not-overwrite'
 
         $rejected = @(
             @('--ssh-listen-address', '999.999.999.999'),
