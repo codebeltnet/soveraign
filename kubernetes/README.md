@@ -73,7 +73,7 @@ Follow this path to go from a clean cluster to a running Soveraign instance pinn
        -EnableSsh `
        -SshAuthorizedKeysFile ~/.ssh/id_ed25519.pub
 
-   # Inspect every rendered file before applying
+   # Inspect every rendered file before applying (keep this directory for rendered manifests only)
    Get-ChildItem ./rendered-colleague-01
    kubectl create namespace soveraign --dry-run=client -o yaml | kubectl apply -f -
    kubectl apply -f ./rendered-colleague-01
@@ -184,11 +184,11 @@ Infrastructure fields that cannot come from a ConfigMap (namespace, resource nam
 
 The render scripts:
 
-- Validate every parameter (DNS-1123 label names, DNS-1123 subdomain node and StorageClass names, exact SemVer 2.0.0 or digest image versions, valid `amd64`/`arm64` arch, Kubernetes quantities including decimal exponents such as `1e3`, IPv4/IPv6 address literals for the SSH listen address, valid SSH public keys).
+- Validate every parameter (DNS-1123 label names, DNS-1123 subdomain node and StorageClass names, exact SemVer 2.0.0 or digest image versions, valid `amd64`/`arm64` arch, Kubernetes quantities including every binary and decimal SI suffix (`n`, `u`, `m`, `k`, `M`, `Gi`, ...) and decimal exponents such as `1e3`, IPv4/IPv6 address literals for the SSH listen address, valid SSH public keys).
 - Reject floating tags such as `latest`, malformed inputs, private SSH keys (`BEGIN ... PRIVATE KEY`), host data roots that resolve to the host root (`/`, `//`) or contain `.`/`..` segments, loopback listen addresses in any spelling when an SSH Service is requested, and any unresolved `{{...}}` placeholders.
 - Quote YAML string values safely to prevent YAML injection and preserve types.
 - Add `SYS_CHROOT` and `AUDIT_WRITE` capabilities **only** when `--enable-ssh` (`-EnableSsh`) is requested.
-- Write complete manifests into a separate output directory so you can inspect and version your private deployment outside this repository before running `kubectl apply`. When an output directory is reused, renderer-managed manifests that the current render does not produce (for example a previous `ssh-service.yml` or `local-storage.yml`) are removed so `kubectl apply -f <dir>` never picks up stale optional resources; unrelated files are left untouched. Removing a file does not delete the resource from the cluster: delete a previously applied optional resource explicitly with `kubectl delete`.
+- Write complete manifests into a separate output directory so you can inspect and version your private deployment outside this repository before running `kubectl apply`. When an output directory is reused, renderer-managed manifests that the current render does not produce (for example a previous `ssh-service.yml` or `local-storage.yml`) are removed, and all current manifests are written before any stale one is deleted, so a failed render leaves the previous files in place. Unrelated files are left untouched, but `kubectl apply -f <dir>` applies **every** `.yml`, `.yaml`, and `.json` file in that directory. Render each instance into its own dedicated directory that holds nothing else, or apply only the named rendered manifests (for example `kubectl apply -f ./rendered/configmap.yml -f ./rendered/soveraign.yml`). Removing a file does not delete the resource from the cluster: delete a previously applied optional resource explicitly with `kubectl delete`.
 
 ## 5. Kubernetes DNS Compatibility (`ndots: 1`)
 
@@ -342,7 +342,7 @@ soveraign-sync-skills reconcile
 Operational guarantees:
 
 - **Zero startup GitHub dependency when installed:** Once valid skills are present in `/home/agent`, ordinary Pod startup reconciles offline and never contacts GitHub.
-- **Safe automatic refresh:** Interactive login shells and `soveraign-install-runtime update` check whether the refresh interval (`SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS`, default `86400` = 24h) has elapsed. Automatic refresh is guarded by an exclusive lock (`flock`), skips when any AI runtime process is currently executing, stages and SHA-256-verifies the entire tree before swapping, preserves the last known-good install on failure, and never alters operator-installed third-party skills.
+- **Safe automatic refresh:** Interactive login shells and `soveraign-install-runtime update` check whether the refresh interval (`SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS`, default `86400` = 24h) has elapsed. Automatic refresh is guarded by an exclusive lock (`flock`), defers when any AI runtime process is currently executing (the deferral counts as an attempt, so the next automatic try waits a full interval), stages and SHA-256-verifies the entire tree before swapping, preserves the last known-good install on failure, and never alters operator-installed third-party skills.
 - **Opt-out:** Pass `--disable-codebelt-skills` (`-DisableCodebeltSkills`) when rendering manifests (setting `SOVERAIGN_CODEBELT_SKILLS_ENABLED="false"`).
 
 ## 9. Optional GitHub Authentication and Identity Separation

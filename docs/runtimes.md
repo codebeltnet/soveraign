@@ -101,7 +101,7 @@ Running `soveraign-install-runtime` reconciles Codebelt skills automatically whe
 
 **First provisioning needs network access.** On a fresh persistent home, the first container start clones the catalogue from GitHub. If that fails (for example, an offline first start), startup continues **without Codebelt skills**, and the failure is recorded in `~/.config/soveraign/skills-state.json` (`soveraign-sync-skills status`). Provisioning is retried on the next container start, on the next `soveraign-install-runtime` run, or immediately with `soveraign-sync-skills sync` once network access is available.
 
-**Automatic refresh.** Every interactive Bash shell (via `/etc/bash.bashrc`, so existing persistent homes with customized `~/.bashrc` files are covered too) starts a background `soveraign-sync-skills sync --if-stale --non-blocking`, with output in `~/.config/soveraign/skills-refresh.log`. The command handles opt-out, interval validation, and gating itself. It contacts GitHub only when `SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS` (default `86400`; `0` disables it) has passed since the last successful check **or failed attempt**, so an outage is retried at most once per interval. Run `soveraign-sync-skills refresh` to refresh or repair immediately.
+**Automatic refresh.** Every interactive Bash shell (via `/etc/bash.bashrc`, so existing persistent homes with customized `~/.bashrc` files are covered too) starts a background `soveraign-sync-skills sync --if-stale --non-blocking`, with output in `~/.config/soveraign/skills-refresh.log`. The command handles opt-out, interval validation, and gating itself. It contacts GitHub only when `SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS` (default `86400`; `0` disables it) has passed since the last successful check, **failed attempt, or deferral**, so an outage is retried at most once per interval. While an AI runtime process is active, an automatic refresh is deferred (recorded as `deferred-active-runtime`) and the next automatic attempt waits a full interval. Run `soveraign-sync-skills refresh` to refresh or repair immediately.
 
 ### 3.4 Empirical Finding on Codex and System `bubblewrap`
 
@@ -218,9 +218,9 @@ Perform all initial interactive logins inside the target instance via `docker ex
   3. Copy the authorization code displayed by the browser and paste it back into the container terminal prompt.
   4. Confirm login status with `claude auth status --text`.
 - **Documented long-lived subscription token option (headless/automation):**
-  Run `claude setup-token` on a browser-equipped workstation with your authorized Claude subscription to generate a long-lived OAuth token, then configure `CLAUDE_CODE_OAUTH_TOKEN` privately inside the target instance (never commit it or share it across unauthorized users).
+  Run `claude setup-token` on a browser-equipped workstation with your authorized Claude subscription to generate a long-lived OAuth token, then configure `CLAUDE_CODE_OAUTH_TOKEN` privately inside the target instance (never commit it or share it across unauthorized users). The stock Compose and Kubernetes deployments do not forward credential variables; wire it explicitly as described in [docs/security.md](security.md).
 - **Optional explicit metered API billing (only when intended):**
-  Set `ANTHROPIC_API_KEY` privately in the instance environment (or use `claude auth login --console`).
+  Set `ANTHROPIC_API_KEY` privately in the instance environment through explicit Compose or Kubernetes wiring ([docs/security.md](security.md)), or use `claude auth login --console`.
 
 ### 6.3 Google Antigravity CLI (`agy`)
 

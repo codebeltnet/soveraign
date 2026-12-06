@@ -113,7 +113,7 @@ pwsh -NoProfile -File ./scripts/Test-SoveraignContainer.ps1 -ImageTag docker.io/
 | [Operations & Persistence](docs/operations.md) | Lifecycles, instance isolation, external kill switch, SSH/`tmux` access, file-first backup/restore, and upgrades |
 | [Security Model](docs/security.md) | Administrative autonomy vs. host authority, container vs. VM isolation, Docker daemon boundaries, and residual risks |
 | [Manual Acceptance Tests](docs/manual-acceptance.md) | Interactive authentication, runtime provisioning, administrative autonomy, kill switch, and external Docker checks |
-| [Roadmap & Non-Goals](docs/roadmap.md) | Staged evolution, native Windows VM strategy, future integrations, and explicit v0.1.0 non-goals |
+| [Roadmap & Non-Goals](docs/roadmap.md) | Staged evolution, native Windows VM strategy, future integrations, and explicit v0.1.x non-goals |
 | [Security Policy](SECURITY.md) | Vulnerability reporting and security boundaries |
 | [Changelog](CHANGELOG.md) | Keep a Changelog release history |
 
