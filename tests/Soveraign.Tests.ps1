@@ -498,6 +498,36 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
     }
 
+    It 'rejects destination directories without modifying existing files or moving staged files inside them' {
+        $outDir = Join-Path $TestDrive 'k8s-dest-dir'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        Remove-Item -LiteralPath (Join-Path $outDir 'soveraign.yml') -Force
+        New-Item -ItemType Directory -Path (Join-Path $outDir 'soveraign.yml') -Force | Out-Null
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw '*is a directory*'
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+        @(Get-ChildItem -LiteralPath (Join-Path $outDir 'soveraign.yml') -Force) | Should -BeNullOrEmpty
+    }
+
+    It 'rolls back already-committed manifests when a later commit step fails' -Skip:(-not $IsWindows) {
+        $outDir = Join-Path $TestDrive 'k8s-commit-rollback'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        # Hold a read-share handle on soveraign.yml so backup copy succeeds, configmap.yml commits,
+        # and then replacing soveraign.yml fails, forcing rollback of configmap.yml.
+        $lock = [System.IO.File]::Open((Join-Path $outDir 'soveraign.yml'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw '*Previous files were restored*'
+        }
+        finally {
+            $lock.Dispose()
+        }
+
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
+    }
+
     It 'keeps the Bash renderer behaviourally equivalent to the PowerShell renderer' -Skip:(-not ($IsLinux -or $IsMacOS)) {
         $renderSh = Join-Path $script:K8sDir 'render-manifests.sh'
         $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl operator@workstation'
@@ -540,6 +570,51 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
             $LASTEXITCODE | Should -Not -Be 0
             @(Get-ChildItem -LiteralPath $shFail -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f $_.Path, $_.Hash }) | Should -Be $before
         }
+
+        # An existing directory at a destination manifest path must fail fast without modifying
+        # earlier manifests or moving staged files inside the directory.
+        $shDirDst = Join-Path $TestDrive 'parity-sh-dest-dir'
+        & bash $renderSh --output-dir $shDirDst --enable-ssh --ssh-listen-address '0.0.0.0' --include-ssh-service | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        Remove-Item -LiteralPath (Join-Path $shDirDst 'soveraign.yml') -Force
+        New-Item -ItemType Directory -Path (Join-Path $shDirDst 'soveraign.yml') -Force | Out-Null
+        $beforeDirDst = @(Get-ChildItem -LiteralPath $shDirDst -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+        & bash $renderSh --output-dir $shDirDst 2>$null | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        @(Get-ChildItem -LiteralPath $shDirDst -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $beforeDirDst
+        @(Get-ChildItem -LiteralPath (Join-Path $shDirDst 'soveraign.yml') -Force) | Should -BeNullOrEmpty
+
+        # A mid-commit mv failure after configmap.yml is replaced must roll back configmap.yml,
+        # keep stale manifests intact, and leave no temporary or backup files behind.
+        $shRollback = Join-Path $TestDrive 'parity-sh-commit-rollback'
+        & bash $renderSh --output-dir $shRollback --enable-ssh --ssh-listen-address '0.0.0.0' --include-ssh-service | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $beforeRollback = @(Get-ChildItem -LiteralPath $shRollback -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        $fakeBin = Join-Path $TestDrive 'parity-sh-fake-bin'
+        New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+        $realMv = (& bash -c 'command -v mv').Trim()
+        $mvWrapper = @"
+#!/usr/bin/env bash
+for arg in "`$@"; do
+    case "`$arg" in
+        *.soveraign.yml.*.tmp) exit 1 ;;
+    esac
+done
+exec "$realMv" "`$@"
+"@
+        [System.IO.File]::WriteAllText((Join-Path $fakeBin 'mv'), ($mvWrapper -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+        & chmod +x (Join-Path $fakeBin 'mv')
+
+        & bash -c 'PATH="$1:$PATH" bash "$2" --output-dir "$3" 2>/dev/null' _ $fakeBin $renderSh $shRollback | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        @(Get-ChildItem -LiteralPath $shRollback -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $beforeRollback
+
+        # Mid-commit mv failure on a fresh output directory must remove newly committed files too.
+        $shRollbackNew = Join-Path $TestDrive 'parity-sh-commit-rollback-new'
+        & bash -c 'PATH="$1:$PATH" bash "$2" --output-dir "$3" 2>/dev/null' _ $fakeBin $renderSh $shRollbackNew | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+        @(Get-ChildItem -LiteralPath $shRollbackNew -Force) | Should -BeNullOrEmpty
 
         $rejected = @(
             @('--ssh-listen-address', '999.999.999.999'),
