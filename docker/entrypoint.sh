@@ -35,16 +35,16 @@ is_default_command() {
 }
 
 ensure_mount_ownership() {
-    # Freshly provisioned Kubernetes PVCs (for example ext4 or hostpath volumes
-    # without fsGroup) may mount owned by root:root or with mode 0777. Fix only
-    # the mountpoint root directory non-recursively via in-container sudo so
-    # existing SSH host keys or nested permissions are never altered and
-    # privileged init containers are not needed. OpenSSH StrictModes also
-    # requires ${HOME} not to be group- or world-writable.
+    # Freshly provisioned Kubernetes PVCs or emptyDir mounts (for example ext4,
+    # hostpath, or cache volumes without fsGroup) may mount owned by root:root
+    # or with mode 0777. Fix only each mountpoint root directory non-recursively
+    # via in-container sudo so existing SSH host keys or nested permissions are
+    # never altered and privileged init containers are not needed. OpenSSH
+    # StrictModes also requires ${HOME} not to be group- or world-writable.
     local uid gid dir
     uid="$(id -u)"
     gid="$(id -g)"
-    for dir in "${HOME}" "${WORKSPACE_DIR}"; do
+    for dir in "${HOME}" "${WORKSPACE_DIR}" "${HOME}/.cache"; do
         if [[ -d "${dir}" && "$(stat -c '%u:%g' "${dir}" 2>/dev/null || echo '')" != "${uid}:${gid}" ]]; then
             sudo -n chown "${uid}:${gid}" "${dir}"
         fi
@@ -112,6 +112,8 @@ escape_sh_double_quoted() {
 }
 
 escape_ere() {
+    # Single quotes are intentional so ERE metacharacters like $() stay literal for sed.
+    # shellcheck disable=SC2016
     printf '%s' "$1" | sed -e 's/[.[\*^$()+?{|\\]/\\&/g'
 }
 
@@ -360,11 +362,21 @@ bootstrap_codebelt_skills() {
         return 0
     fi
 
-    # --initial never contacts GitHub when valid skills are already installed;
-    # on a fresh empty persistent home it performs a bounded initial sync.
-    if ! soveraign-sync-skills sync --initial --non-blocking; then
-        echo "WARNING: Initial Codebelt Agentic skills provisioning did not complete; container startup continues and you can retry with 'soveraign-sync-skills sync'." >&2
+    # Fast synchronous offline path: when valid skills are already present on
+    # persistent storage, reconcile runtime links offline without contacting GitHub.
+    if soveraign-sync-skills sync --initial --offline-only --non-blocking >/dev/null 2>&1; then
+        return 0
     fi
+
+    # Fresh empty persistent home (or invalid state): decouple initial network
+    # provisioning from container and SSH startup so unreachable upstream services
+    # cannot delay SSH availability or Kubernetes readiness. tini (PID 1) reaps
+    # this background subshell cleanly when the bounded sync completes.
+    (
+        if ! soveraign-sync-skills sync --initial --non-blocking; then
+            echo "WARNING: Initial Codebelt Agentic skills provisioning did not complete; container startup continues and you can retry with 'soveraign-sync-skills sync'." >&2
+        fi
+    ) </dev/null &
 }
 
 merge_declarative_authorized_keys() {
@@ -586,13 +598,13 @@ seed_defaults
 apply_runtime_identity
 
 if is_default_command "$@"; then
-    bootstrap_codebelt_skills
-
     if is_truthy "${SOVERAIGN_SSH_ENABLED:-false}"; then
         configure_sshd
+        bootstrap_codebelt_skills
         exec sudo -n /usr/sbin/sshd -D -e -f /run/soveraign/sshd_config
     fi
 
+    bootstrap_codebelt_skills
     exec sleep infinity
 fi
 
