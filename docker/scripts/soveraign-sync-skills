@@ -397,7 +397,8 @@ reconcile_runtime_links() {
     local -a runtime_names=()
     local -a managed_links=()
     local -A prev_managed_links=()
-    local line rt target_dir skill src_path dst_path link_target prev_link
+    local has_managed_links_field=false
+    local line rt target_dir skill src_path dst_path link_target prev_link link_name
 
     mapfile -t managed_skills < <(read_state_managed_skills)
     if [[ "${#managed_skills[@]}" -eq 0 ]]; then
@@ -405,6 +406,7 @@ reconcile_runtime_links() {
     fi
 
     if [[ -f "${STATE_FILE}" ]] && jq -e '.managedRuntimeLinks | type == "array"' "${STATE_FILE}" >/dev/null 2>&1; then
+        has_managed_links_field=true
         while IFS= read -r prev_link; do
             [[ -n "${prev_link}" ]] || continue
             prev_managed_links["${prev_link}"]=1
@@ -433,9 +435,6 @@ reconcile_runtime_links() {
                 link_target="$(readlink "${dst_path}" 2>/dev/null || true)"
                 if [[ "${link_target}" == "${src_path}" ]]; then
                     managed_links+=("${dst_path}")
-                elif [[ "${link_target}" == "${CANONICAL_SKILLS_DIR}/"* ]]; then
-                    ln -sfn "${src_path}" "${dst_path}" || return 1
-                    managed_links+=("${dst_path}")
                 else
                     echo "WARNING: Preserving existing unmanaged symlink '${dst_path}' -> '${link_target}' in ${rt} skills directory." >&2
                 fi
@@ -447,12 +446,13 @@ reconcile_runtime_links() {
             fi
         done
 
-        # Remove stale Soveraign-owned symlinks pointing into canonical ~/.agents/skills for pruned skills.
+        # Remove stale Soveraign-owned symlinks pointing to pruned canonical skills.
         for dst_path in "${target_dir}"/*; do
             [[ -L "${dst_path}" ]] || continue
             link_target="$(readlink "${dst_path}" 2>/dev/null || true)"
-            if [[ "${link_target}" == "${CANONICAL_SKILLS_DIR}/"* && ! -d "${link_target}" ]]; then
-                if [[ "${#prev_managed_links[@]}" -eq 0 || -n "${prev_managed_links[${dst_path}]+set}" ]]; then
+            link_name="$(basename "${dst_path}")"
+            if [[ "${link_target}" == "${CANONICAL_SKILLS_DIR}/${link_name}" && ! -d "${link_target}" ]]; then
+                if [[ "${has_managed_links_field}" == "false" || -n "${prev_managed_links[${dst_path}]+set}" ]]; then
                     rm -f "${dst_path}" || return 1
                 fi
             fi
@@ -649,6 +649,9 @@ sync_skills() {
     exec 9>"${LOCK_FILE}"
     if [[ "${non_blocking}" == "true" ]]; then
         if ! flock -n 9; then
+            if [[ "${offline_only}" == "true" ]]; then
+                return 75
+            fi
             echo "Another skills sync is already in progress; skipping overlapping refresh."
             return 0
         fi
@@ -673,7 +676,9 @@ sync_skills() {
     if verify_canonical_skills true; then
         canonical_valid=true
         if [[ "${initial_only}" == "true" ]]; then
-            reconcile_runtime_links || true
+            if ! reconcile_runtime_links; then
+                return 1
+            fi
         fi
     fi
 
@@ -844,16 +849,46 @@ sync_skills() {
         prev_managed_map["${prev_skill}"]=1
     done
 
+    local -a runtime_target_dirs=()
+    local rt_line rt_target_dir rt_dir rt_check rt_link colliding_path
+    while IFS= read -r rt_line; do
+        [[ -n "${rt_line}" ]] || continue
+        rt_target_dir="${rt_line#*|}"
+        if [[ "${rt_target_dir}" != "${CANONICAL_SKILLS_DIR}" ]]; then
+            runtime_target_dirs+=("${rt_target_dir}")
+        fi
+    done < <(detect_runtime_skill_targets)
+
     for skill_name in "${maintained_skills[@]}"; do
-        dst_check="${CANONICAL_SKILLS_DIR}/${skill_name}"
-        if [[ -e "${dst_check}" || -L "${dst_check}" ]] && [[ -z "${prev_managed_map[${skill_name}]+set}" ]]; then
+        colliding_path=""
+        if [[ -z "${prev_managed_map[${skill_name}]+set}" ]]; then
+            dst_check="${CANONICAL_SKILLS_DIR}/${skill_name}"
+            if [[ -e "${dst_check}" || -L "${dst_check}" ]]; then
+                colliding_path="${dst_check}"
+            else
+                for rt_dir in "${runtime_target_dirs[@]}"; do
+                    rt_check="${rt_dir}/${skill_name}"
+                    if [[ -L "${rt_check}" ]]; then
+                        rt_link="$(readlink "${rt_check}" 2>/dev/null || true)"
+                        if [[ "${rt_link}" != "${CANONICAL_SKILLS_DIR}/${skill_name}" ]]; then
+                            colliding_path="${rt_check}"
+                            break
+                        fi
+                    elif [[ -e "${rt_check}" ]]; then
+                        colliding_path="${rt_check}"
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ -n "${colliding_path}" ]]; then
             if [[ "${skill_name}" == "agent-smith" ]]; then
-                local msg="Refusing to overwrite unmanaged existing skill '${dst_check}'; remove or rename it to install required Codebelt skill 'agent-smith'."
+                local msg="Refusing to overwrite unmanaged existing skill '${colliding_path}'; remove or rename it to install required Codebelt skill 'agent-smith'."
                 record_failure_state "${msg}"
                 echo "ERROR: ${msg} Existing installation preserved." >&2
                 return 1
             fi
-            echo "WARNING: Preserving unmanaged existing skill '${dst_check}'; skipping Codebelt-managed installation of '${skill_name}'." >&2
+            echo "WARNING: Preserving unmanaged existing skill '${colliding_path}'; skipping Codebelt-managed installation of '${skill_name}'." >&2
             continue
         fi
         effective_managed_skills+=("${skill_name}")
@@ -919,7 +954,7 @@ sync_skills() {
         excluded_json="$(printf '%s\n' "${excluded_skills[@]}" | jq -Rn '[inputs | select(length > 0)] | unique')"
     fi
 
-    local prev_links_json="[]"
+    local prev_links_json="null"
     if [[ -f "${STATE_FILE}" ]] && jq -e '.managedRuntimeLinks | type == "array"' "${STATE_FILE}" >/dev/null 2>&1; then
         prev_links_json="$(jq -c '.managedRuntimeLinks' "${STATE_FILE}")"
     fi
@@ -1031,7 +1066,7 @@ sync_skills() {
         fi
     fi
     if [[ "${commit_failed}" == "false" ]]; then
-        if ! verify_installed_skills true; then
+        if ! verify_installed_skills false >/dev/null; then
             commit_failed=true
             fail_reason="Post-commit verification of installed Codebelt skills failed for revision ${cloned_sha}."
         fi
