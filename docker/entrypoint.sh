@@ -480,20 +480,24 @@ prepare_ssh_host_keys() {
         fi
     done
 
-    # Preserve existing valid pilot host keys from prior manual setups where compatible.
+    # Preserve existing valid pilot host keys from prior manual setups where compatible
+    # (recognizing both standard ssh_host_<type>_key and pilot sshd_host_<type>_key names).
     if [[ "${found_any}" == "false" ]]; then
-        local legacy_dir
+        local legacy_dir prefix
         for legacy_dir in "${HOME}/.ssh/host_keys" "${HOME}/.ssh"; do
             for kt in "${key_types[@]}"; do
-                cand="${legacy_dir}/ssh_host_${kt}_key"
-                if sudo -n test -s "${cand}" && sudo -n ssh-keygen -y -f "${cand}" >/dev/null 2>&1; then
-                    sudo -n install -o root -g root -m 0600 "${cand}" "${host_key_dir}/ssh_host_${kt}_key"
-                    derive_public_host_key "${host_key_dir}/ssh_host_${kt}_key"
-                    sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
-                    sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
-                    echo "Preserved existing SSH ${kt} host key from '${cand}' into '${host_key_dir}'."
-                    found_any=true
-                fi
+                for prefix in ssh_host sshd_host; do
+                    cand="${legacy_dir}/${prefix}_${kt}_key"
+                    if sudo -n test -f "${cand}" && sudo -n test ! -L "${cand}" && sudo -n test -s "${cand}" && sudo -n ssh-keygen -y -f "${cand}" >/dev/null 2>&1; then
+                        sudo -n install -o root -g root -m 0600 "${cand}" "${host_key_dir}/ssh_host_${kt}_key"
+                        derive_public_host_key "${host_key_dir}/ssh_host_${kt}_key"
+                        sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
+                        sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
+                        echo "Preserved existing SSH ${kt} host key from '${cand}' into '${host_key_dir}'."
+                        found_any=true
+                        break
+                    fi
+                done
             done
             if [[ "${found_any}" == "true" ]]; then
                 break
