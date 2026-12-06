@@ -156,9 +156,12 @@ Important local-storage properties:
 - **Reclaim policy:** `local-storage.yml` sets `persistentVolumeReclaimPolicy: Retain` so deleting a PVC never wipes agent data.
 - **Capacity is not a quota:** A directory-backed local PV `capacity.storage` value (such as `20Gi` or `50Gi`) is a Kubernetes binding declaration, not an OS filesystem quota. Enforce real storage quotas at the host filesystem or LVM/ZFS layer if required.
 
-### Option B: Existing PersistentVolumeClaims or Dynamic StorageClass
+### Option B: Existing Separate PersistentVolumeClaims or Dynamic StorageClass
 
-If you already have PVCs (for example from a cluster StorageClass or an earlier v0.1.0 pilot deployment), omit `--include-local-storage` and pass `--home-pvc <name>` and `--workspace-pvc <name>` when rendering.
+If you already have **separate** PVCs whose roots map directly to `/home/agent` and `/workspace` (for example from a cluster StorageClass), omit `--include-local-storage` and pass `--home-pvc <name>` and `--workspace-pvc <name>` when rendering.
+
+> [!IMPORTANT]
+> If you are upgrading from an earlier v0.1.0 pilot that used a **single retained PVC** mounted with `subPath: home` and `subPath: workspace` (for example `<instance>-data`), do **not** pass that single PVC to both `--home-pvc` and `--workspace-pvc`. Follow the [Non-Destructive Migration from a v0.1.0 Single-PVC (`subPath`) / Legacy-Selector Pilot](#non-destructive-migration-from-a-v010-single-pvc-subpath--legacy-selector-pilot) procedure in Section 12 instead.
 
 ### Note on Network Filesystems (NFS / SMB / Distributed Storage)
 
@@ -209,7 +212,7 @@ OpenSSH Server (`openssh-server`) and `iproute2` are included in the base image,
 
 When enabled (`--enable-ssh` / `-EnableSsh`):
 
-- `soveraign-entrypoint` generates a persistent instance `ed25519` host key once in `/home/agent/.config/soveraign/ssh/host_keys` (`0600 root:root` private key, `0644` public key) and preserves it across Pod replacements. Existing compatible pilot keys under `~/.ssh/host_keys` or `~/.ssh` are automatically preserved.
+- `soveraign-entrypoint` generates a persistent instance `ed25519` host key once in `/home/agent/.config/soveraign/ssh/host_keys` (`0600 root:root` private key, `0644` public key) and preserves it across Pod replacements. Existing compatible pilot keys under `~/.ssh/host_keys` or `~/.ssh` (both `ssh_host_*_key` and `sshd_host_*_key` naming conventions) are automatically preserved.
 - Declarative public keys from `SOVERAIGN_SSH_AUTHORIZED_KEYS` are merged cleanly inside managed markers in `~/.ssh/authorized_keys`, preserving any manually added keys.
 - `sshd` binds strictly to loopback (`127.0.0.1:2222` by default for `kubectl port-forward`), or to an explicit network-accessible address (such as `0.0.0.0`) when paired with an optional private Kubernetes Service (`ssh-service.yml` or `ssh-service-tailscale.yml`). It allows only `agent`, requires public-key authentication (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no`), keeps privilege separation enabled, supports interactive PTYs, non-interactive commands, SFTP, and local/Unix-socket forwarding for remote IDEs, and runs in foreground under `tini` so failures propagate immediately to `kubectl logs` and Pod status.
 
@@ -416,14 +419,246 @@ Re-establish `kubectl port-forward` (if using loopback port-forward) or connect 
 
 ### Upgrading from v0.1.0 to v0.1.1
 
-Existing v0.1.0 persistent `/home/agent` and `/workspace` volumes are fully compatible with v0.1.1:
+Existing v0.1.0 persistent `/home/agent` and `/workspace` data is fully compatible with v0.1.1, including installed runtimes, provider and GitHub authentication, SSH host keys (`ssh_host_*_key` and `sshd_host_*_key`), `authorized_keys`, Git configuration, pre-existing Codebelt Agentic skills (`~/.agents/.skill-lock.json`), and `/workspace` repositories.
+
+**Check your existing Deployment selector and PVC mount layout before running `kubectl apply`:**
+
+```bash
+kubectl -n <namespace> get deployment/<instance> \
+    -o jsonpath='selector={.spec.selector.matchLabels}{"\n"}mounts={.spec.template.spec.containers[0].volumeMounts}{"\n"}'
+```
+
+- **Already on separate PVC roots AND `app.kubernetes.io/*` selector:** Follow the **Standard In-Place Upgrade** below.
+- **Single retained PVC with `subPath: home` / `subPath: workspace` (for example `<instance>-data`) and/or a legacy Deployment selector (for example `app: <instance>`):** Follow the **Non-Destructive Migration** procedure directly below. Kubernetes rejects changing `Deployment.spec.selector` in place (`field is immutable`), and `soveraign.yml` mounts separate PVC roots without `subPath`, so passing a single `subPath` PVC to both `--home-pvc` and `--workspace-pvc` would mount the parent directory containing `home/` and `workspace/` directly at both `/home/agent` and `/workspace`.
+
+#### Standard In-Place Upgrade (Separate PVC Roots + Standard Selector)
 
 1. Back up `/home/agent` and `/workspace` first (see below).
-2. Render the v0.1.1 manifests into a **new** output directory (for example `./rendered-colleague-01-v0.1.1`) pointing to your **existing** namespace, instance name, and PVC names (`--home-pvc`, `--workspace-pvc`), omitting `--include-local-storage` if your PVs/PVCs already exist. Keep the previously rendered v0.1.0 directory unchanged for rollback.
+2. Render the v0.1.1 manifests into a **new** output directory (for example `./rendered-colleague-01-v0.1.1`) pointing to your **existing** namespace, instance name, and separate PVC names (`--home-pvc`, `--workspace-pvc`), omitting `--include-local-storage` if your PVs/PVCs already exist. Keep the previously rendered v0.1.0 directory unchanged for rollback.
 3. Inspect the rendered YAML (`kubectl diff -f ./rendered-colleague-01-v0.1.1`).
 4. Apply (`kubectl apply -f ./rendered-colleague-01-v0.1.1`). Because `strategy.type: Recreate` is configured, Kubernetes stops the v0.1.0 Pod before starting the v0.1.1 Pod against the same PVCs.
-5. Reconnect and verify existing runtimes, auth, GitHub credentials, SSH host keys, skills (`soveraign-sync-skills status`), and repositories are preserved without reauthentication.
+5. Reconnect and verify existing runtimes, auth, GitHub credentials, SSH host keys, skills (`soveraign-sync-skills verify`), and repositories are preserved without reauthentication.
 6. To roll back if needed, re-apply the previous release's ConfigMap and Deployment **together** from the retained v0.1.0 directory (or re-render them with the v0.1.0 release assets): `kubectl apply -f ./rendered-colleague-01-v0.1.0`. `kubectl apply -f <dir>` processes files in lexical order, so `configmap.yml` is updated before `soveraign.yml` replaces the Pod. Do not rely on `kubectl rollout undo` alone: it reverts only the Deployment's Pod template and leaves the v0.1.1 ConfigMap in place, so the old image would start with v0.1.1 environment settings. Delete any optional resources the v0.1.1 render added that the previous render does not contain (for example `kubectl -n soveraign delete service colleague-01-ssh`).
+
+#### Non-Destructive Migration from a v0.1.0 Single-PVC (`subPath`) / Legacy-Selector Pilot
+
+Use this procedure to migrate an existing v0.1.0 pilot deployment (for example a single retained PVC `<old-data-pvc>` mounted with `subPath: home` at `/home/agent` and `subPath: workspace` at `/workspace`, and/or a legacy Deployment selector such as `app: <old-deployment>`) onto the generic v0.1.1 manifests without losing data, runtimes, credentials, SSH host identity, Git config, or repositories.
+
+##### Phase 1: Snapshot Pre-Migration Resources and Verify `Retain` Policy
+
+1. **[Workstation]** Export the existing Deployment, PVC, and PV manifests into a private directory outside the repository, confirm the PV reclaim policy, and record the current Git identity and SSH host key fingerprint:
+
+   ```bash
+   mkdir -p ./pre-v0.1.1-backup
+   kubectl -n <namespace> get deployment <old-deployment> -o yaml > ./pre-v0.1.1-backup/deployment.yml
+   kubectl -n <namespace> get pvc <old-data-pvc> -o yaml > ./pre-v0.1.1-backup/pvc.yml
+   OLD_PV="$(kubectl -n <namespace> get pvc <old-data-pvc> -o jsonpath='{.spec.volumeName}')"
+   kubectl get pv "${OLD_PV}" -o yaml > ./pre-v0.1.1-backup/pv.yml
+
+   # Verify reclaim policy and check whether the PV is a static local PV
+   kubectl get pv "${OLD_PV}" -o jsonpath='reclaim={.spec.persistentVolumeReclaimPolicy} localPath={.spec.local.path}{"\n"}'
+
+   # Record existing global Git identity and SSH host key fingerprint for post-migration verification
+   kubectl -n <namespace> exec deployment/<old-deployment> -- bash -lc '
+     git config --global --list || true
+     for k in \
+       /home/agent/.config/soveraign/ssh/host_keys/ssh_host_*_key.pub \
+       /home/agent/.ssh/host_keys/ssh_host_*_key.pub \
+       /home/agent/.ssh/ssh_host_*_key.pub \
+       /home/agent/.ssh/sshd_host_*_key.pub; do
+       [ -r "$k" ] && ssh-keygen -lf "$k"
+     done
+   '
+   ```
+
+   > [!IMPORTANT]
+   > Confirm `reclaim=Retain` before deleting any PVC or PV object. If the existing PV is not `Retain`, patch it first (`kubectl patch pv "${OLD_PV}" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`) or use **Path B** (which keeps `<old-data-pvc>` untouched).
+
+##### Phase 2: Scale Down Cleanly and Take a File-First Backup
+
+2. **[Workstation]** Scale the existing Deployment to `0` and wait until its Pod terminates completely so SQLite databases, OAuth tokens, and Git repositories are quiescent:
+
+   ```bash
+   kubectl -n <namespace> scale deployment/<old-deployment> --replicas=0
+   kubectl -n <namespace> wait --for=delete pod -l app=<old-deployment> --timeout=60s
+   ```
+
+   *(Replace `-l app=<old-deployment>` with your existing Deployment's selector labels if different.)*
+
+3. **[Kubernetes Host]** (When using a static local PV) Create a verified file-first backup archive of `<host-data-root>/home` and `<host-data-root>/workspace` while the Pod is stopped:
+
+   ```bash
+   sudo tar --numeric-owner -czpf "/var/backups/soveraign-<instance>-pre-v0.1.1-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" \
+       -C <host-data-root> home workspace
+   ```
+
+##### Phase 3: Migrate Storage and Replace the Immutable Deployment Selector
+
+Choose **Path A** if your existing PV is a static local `Retain` PV whose `local.path` (`<host-data-root>`) already contains `home/` and `workspace/` subdirectories, or **Path B** if your existing single PVC is backed by a dynamic/CSI StorageClass (or you prefer to leave `<old-data-pvc>` completely untouched as a rollback volume).
+
+###### Path A: Static Local `Retain` PV (Zero-Copy Transition to Separate PVC Roots)
+
+Because `<host-data-root>` already contains `<host-data-root>/home` and `<host-data-root>/workspace`, Soveraign's generic `local-storage.yml` binds directly to those exact existing directories without copying data.
+
+1. **[Workstation]** After verifying `reclaim=Retain` and the Phase 2 backup, delete the old Deployment (resolving the immutable `spec.selector`), delete the old single PVC, and delete the old `Retain` PV Kubernetes API object (**host files under `<host-data-root>/home` and `<host-data-root>/workspace` remain completely untouched**):
+
+   ```bash
+   kubectl -n <namespace> delete deployment <old-deployment>
+   kubectl -n <namespace> delete pvc <old-data-pvc>
+   kubectl delete pv "${OLD_PV}"
+   ```
+
+2. **[Workstation]** Render the generic `v0.1.1` manifests into a dedicated output directory pointing to the **same** `--host-data-root` and matching the existing Git identity recorded in Phase 1 (or omit both `--git-user-name` and `--git-user-email` if you manage `~/.gitconfig` manually):
+
+   ```bash
+   NODE_NAME='<your-node-name>'
+   TARGET_ARCH="$(kubectl get node "${NODE_NAME}" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}')"
+
+   ./soveraign-k8s/render-manifests.sh \
+       --output-dir ./rendered-<instance>-v0.1.1 \
+       --namespace <namespace> \
+       --instance-name <instance> \
+       --target-arch "${TARGET_ARCH}" \
+       --node-name "${NODE_NAME}" \
+       --agent-name <agent-name> \
+       --agent-display-name '<agent-display-name>' \
+       --git-user-name '<existing-git-user-name>' \
+       --git-user-email '<existing-git-user-email>' \
+       --timezone '<existing-tz>' \
+       --include-local-storage \
+       --host-data-root <host-data-root> \
+       --enable-ssh \
+       --ssh-authorized-keys-file ~/.ssh/<operator-key>.pub
+   ```
+
+   *(Add `--ssh-listen-address 0.0.0.0 --include-ssh-service ...` or `--include-tailscale-ssh-service ...` if exposing a private SSH Service. On Windows, run `./soveraign-k8s/render-manifests.ps1` with the equivalent PowerShell parameters.)*
+
+3. **[Workstation]** Inspect the rendered YAML, apply, and wait for rollout:
+
+   ```bash
+   ls -la ./rendered-<instance>-v0.1.1
+   kubectl apply -f ./rendered-<instance>-v0.1.1
+   kubectl -n <namespace> rollout status deployment/<instance>
+   ```
+
+###### Path B: Dynamic / Non-Local Single `subPath` PVC (Non-Destructive Copy Migration)
+
+When `<old-data-pvc>` is backed by a dynamic/CSI StorageClass (or you want to retain `<old-data-pvc>` untouched for instant rollback):
+
+1. **[Workstation]** Create two new empty PVCs (`<instance>-home` and `<instance>-workspace`) using your cluster StorageClass.
+2. **[Workstation]** Run a one-shot migration Pod mounting `<old-data-pvc>` **read-only** and copying `home/` and `workspace/` into the two new PVCs with `sudo -n tar --numeric-owner` (using the same non-root `1000:1000` security context as `soveraign.yml` while preserving both `1000:1000` agent files and `0600 root:root` SSH host keys, symlinks, and hidden files):
+
+   ```yaml
+   # Save to ./migrate-pvc.yml, substitute placeholders, apply, wait for Succeeded, then delete the Pod.
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: soveraign-pvc-migrate
+     namespace: <namespace>
+   spec:
+     restartPolicy: Never
+     automountServiceAccountToken: false
+     nodeSelector:
+       kubernetes.io/os: linux
+       kubernetes.io/arch: <target-arch>
+     containers:
+       - name: migrate
+         image: docker.io/codebeltnet/soveraign:0.1.1
+         imagePullPolicy: IfNotPresent
+         securityContext:
+           privileged: false
+           allowPrivilegeEscalation: true
+           runAsUser: 1000
+           runAsGroup: 1000
+           runAsNonRoot: true
+         command:
+           - /bin/bash
+           - -euo
+           - pipefail
+           - -c
+           - |
+             test -d /source/home && test -d /source/workspace
+             test -z "$(find /target/home -mindepth 1 -maxdepth 1 ! -name 'lost+found' -print)"
+             test -z "$(find /target/workspace -mindepth 1 -maxdepth 1 ! -name 'lost+found' -print)"
+             sudo -n tar --numeric-owner -C /source/home -cf - . | sudo -n tar --numeric-owner -C /target/home -xpf -
+             sudo -n tar --numeric-owner -C /source/workspace -cf - . | sudo -n tar --numeric-owner -C /target/workspace -xpf -
+             sudo -n chown 1000:1000 /target/home /target/workspace
+             echo "MIGRATION_COPY_OK"
+         volumeMounts:
+           - name: old-data
+             mountPath: /source
+             readOnly: true
+           - name: new-home
+             mountPath: /target/home
+           - name: new-workspace
+             mountPath: /target/workspace
+     volumes:
+       - name: old-data
+         persistentVolumeClaim:
+           claimName: <old-data-pvc>
+           readOnly: true
+       - name: new-home
+         persistentVolumeClaim:
+           claimName: <instance>-home
+       - name: new-workspace
+         persistentVolumeClaim:
+           claimName: <instance>-workspace
+   ```
+
+   ```bash
+   kubectl apply -f ./migrate-pvc.yml
+   kubectl -n <namespace> wait --for=jsonpath='{.status.phase}'=Succeeded pod/soveraign-pvc-migrate --timeout=600s
+   kubectl -n <namespace> logs pod/soveraign-pvc-migrate
+   kubectl -n <namespace> delete pod soveraign-pvc-migrate
+   ```
+
+3. **[Workstation]** Delete the old Deployment (`kubectl -n <namespace> delete deployment <old-deployment>`), keeping `<old-data-pvc>` intact until post-migration verification succeeds.
+4. **[Workstation]** Render the generic `v0.1.1` manifests **without** `--include-local-storage`, passing `--home-pvc <instance>-home --workspace-pvc <instance>-workspace` (plus your instance, Git identity, and SSH flags), inspect, and apply:
+
+   ```bash
+   kubectl apply -f ./rendered-<instance>-v0.1.1
+   kubectl -n <namespace> rollout status deployment/<instance>
+   ```
+
+5. Only after Phase 4 verification passes completely, optionally back up and delete `<old-data-pvc>`.
+
+*(Note: If your existing pilot already has **two separate PVCs** whose roots map directly to `/home/agent` and `/workspace`, and differs **only** in its legacy `Deployment.spec.selector`, simply run Phase 1, Phase 2, delete the old Deployment (`kubectl -n <namespace> delete deployment <old-deployment>` — leaving both existing PVCs untouched), and apply the rendered v0.1.1 manifests with `--home-pvc` and `--workspace-pvc`.)*
+
+##### Phase 4: Verify Preserved State
+
+**[Workstation / Soveraign Container]** Verify every persistent surface before retiring backups:
+
+```bash
+kubectl -n <namespace> exec deployment/<instance> -- bash -lc '
+  set -euo pipefail
+  df -h /home/agent /workspace /home/agent/.cache
+  ssh-keygen -lf /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub
+  soveraign-install-runtime list
+  git config --global --list
+  soveraign-sync-skills status
+  soveraign-sync-skills verify
+  ls -la /workspace
+'
+```
+
+Confirm:
+
+- **SSH host identity:** The SHA256 fingerprint matches Phase 1 identically (existing `ssh_host_*_key` and pilot `sshd_host_*_key` keys under `~/.ssh` are preserved automatically), existing `~/.ssh/authorized_keys` remain accepted, and `ssh` reconnects without `known_hosts` warnings.
+- **Runtimes & authentication:** Previously installed runtimes under `/home/agent/.local`, provider auth (`codex login status`, `claude auth status --text`, etc.), and `gh auth status --hostname github.com` work without reauthentication.
+- **Git identity & `git-visual-commits`:** `user.name`, `user.email`, `alias.bot`, and `gh` credential helpers are intact, and both `git commit` and `git bot commit` attribute commits accurately.
+- **Codebelt Agentic skills:** Pre-existing `codebeltnet/agentic` skills recorded in `~/.agents/.skill-lock.json` and relative runtime symlinks are adopted cleanly into `skills-state.json` while third-party skills remain untouched.
+- **Repositories:** Git clones and worktrees under `/workspace/<org>/<repo>` are intact.
+
+##### Phase 5: Deterministic Rollback (If Needed)
+
+1. **[Workstation]** Scale down and remove the `v0.1.1` Deployment (and any newly added `configmap.yml` / optional SSH Service):
+   ```bash
+   kubectl -n <namespace> scale deployment/<instance> --replicas=0
+   kubectl -n <namespace> wait --for=delete pod -l app.kubernetes.io/instance=<instance> --timeout=60s
+   kubectl delete -f ./rendered-<instance>-v0.1.1
+   ```
+   *(For **Path A**, deleting `local-storage.yml` removes only the two new PVC and `Retain` PV API objects; host files under `<host-data-root>/home` and `<host-data-root>/workspace` remain untouched. Any prior host files inside `<host-data-root>/home/.cache` were only shadowed by `emptyDir`, never deleted.)*
+2. **[Workstation]** Re-apply your original v0.1.0 PV/PVC (Path A only; Path B never modified `<old-data-pvc>`) and original v0.1.0 Deployment manifest (using your original manifest files, or stripping server-assigned `metadata.uid`, `metadata.resourceVersion`, `metadata.creationTimestamp`, `status`, and `spec.claimRef.uid` from `./pre-v0.1.1-backup/*.yml`), and confirm the v0.1.0 Pod returns `Ready`.
 
 ### Operator-Controlled Stop and Emergency Kill Switch
 
