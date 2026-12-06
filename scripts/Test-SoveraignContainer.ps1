@@ -1026,6 +1026,39 @@ HOME="$MOCK_HOME" soveraign-sync-skills sync --initial --offline-only >/dev/null
 test -L "$MOCK_HOME/.config/opencode/skills/agent-smith"
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
+# 11. Pre-existing v0.1.0 skills CLI install (.skill-lock.json + relative runtime symlinks)
+#     is adopted cleanly on first v0.1.1 sync while third-party skills and extra runtime dirs stay untouched
+PILOT_HOME="$WORK_TMP/pilot-home"
+mkdir -p "$PILOT_HOME/.agents/skills/agent-smith" \
+         "$PILOT_HOME/.agents/skills/sample-skill" \
+         "$PILOT_HOME/.agents/skills/find-skills" \
+         "$PILOT_HOME/.claude/skills/synced" \
+         "$PILOT_HOME/.gemini/config/skills"
+printf -- '---\nname: agent-smith\ndescription: Legacy v0.1.0 pilot copy\n---\n# Legacy Agent Smith\n' > "$PILOT_HOME/.agents/skills/agent-smith/SKILL.md"
+printf -- '---\nname: sample-skill\ndescription: Legacy v0.1.0 pilot copy\n---\n# Legacy Sample\n' > "$PILOT_HOME/.agents/skills/sample-skill/SKILL.md"
+printf -- '---\nname: find-skills\ndescription: Third-party skill\n---\n# Find Skills\n' > "$PILOT_HOME/.agents/skills/find-skills/SKILL.md"
+printf 'synced-runtime-file\n' > "$PILOT_HOME/.claude/skills/synced/marker.txt"
+ln -s "../../.agents/skills/agent-smith" "$PILOT_HOME/.claude/skills/agent-smith"
+ln -s "../../.agents/skills/sample-skill" "$PILOT_HOME/.claude/skills/sample-skill"
+ln -s "../../.agents/skills/find-skills" "$PILOT_HOME/.claude/skills/find-skills"
+ln -s "../../../.agents/skills/agent-smith" "$PILOT_HOME/.gemini/config/skills/agent-smith"
+jq -n --arg repo "$UPSTREAM" '{
+    version: 3,
+    skills: {
+        "agent-smith": { source: "local/mock", sourceType: "git", sourceUrl: $repo },
+        "sample-skill": { source: "local/mock", sourceType: "git", sourceUrl: $repo },
+        "find-skills": { source: "vercel-labs/skills", sourceType: "github", sourceUrl: "https://github.com/vercel-labs/skills.git" }
+    }
+}' > "$PILOT_HOME/.agents/.skill-lock.json"
+
+HOME="$PILOT_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills sync --initial >/dev/null
+HOME="$PILOT_HOME" soveraign-sync-skills verify >/dev/null
+grep -Fq '# Agent Smith v3' "$PILOT_HOME/.agents/skills/agent-smith/SKILL.md"
+grep -Fq '# Find Skills' "$PILOT_HOME/.agents/skills/find-skills/SKILL.md"
+test "$(cat "$PILOT_HOME/.claude/skills/synced/marker.txt")" = "synced-runtime-file"
+test -L "$PILOT_HOME/.claude/skills/agent-smith"
+test -L "$PILOT_HOME/.gemini/config/skills/agent-smith"
+
 echo "SKILLS_LIFECYCLE_OK"
 '@
     $skillsLifeOut = (Invoke-ContainerBash -ContainerName $c2 -Script $skillsLifecycleScript) -join "`n"
@@ -1404,7 +1437,7 @@ ssh -i "`$TMP_SSH/id1" -p 2224 -o BatchMode=yes -o StrictHostKeyChecking=yes -o 
     $netReOut = (Invoke-CheckedDocker @('run', '--rm', '--network', $sshNetName, '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', $sshNetReconnectScript)) -join "`n"
     Assert-Condition ($netReOut -match 'NET_SSH_REPLACED_OK') 'New SSH connection succeeds through the same private service endpoint after container replacement with identical host key'
 
-    # 14f. Simulated v0.1.0 -> v0.1.1 upgrade + file-first backup and isolated restore + root-owned PVC mountpoint init
+    # 14f. Simulated v0.1.0 -> v0.1.1 upgrade (including pilot sshd_host_ed25519_key + Git identity/helpers) + file-first backup and isolated restore + root-owned PVC mountpoint init
     $null = Invoke-CheckedDocker @('volume', 'create', $upgradeHomeVol)
     $null = Invoke-CheckedDocker @('volume', 'create', $upgradeWorkVol)
     $seedV010Script = @"
@@ -1417,16 +1450,30 @@ printf 'github.com:\n  user: pilot-synth\n' > /home/agent/.config/gh/hosts.yml
 printf '%s\n' '$pub2' > /home/agent/.ssh/authorized_keys
 chmod 0700 /home/agent/.ssh
 chmod 0600 /home/agent/.ssh/authorized_keys
+sudo -n ssh-keygen -q -t ed25519 -N '' -f /home/agent/.ssh/sshd_host_ed25519_key
+sudo -n chown root:root /home/agent/.ssh/sshd_host_ed25519_key /home/agent/.ssh/sshd_host_ed25519_key.pub
+sudo -n chmod 0600 /home/agent/.ssh/sshd_host_ed25519_key
+sudo -n chmod 0644 /home/agent/.ssh/sshd_host_ed25519_key.pub
 printf '# pilot custom bashrc\n' > /home/agent/.bashrc
+git config --global user.name "Pilot Synth [bot]"
+git config --global user.email "pilot-synth@example.invalid"
+git config --global alias.bot '!git -c user.name="Pilot Synth [bot]" -c user.email="pilot-synth@example.invalid"'
+git config --global --add credential.https://github.com.helper ''
+git config --global --add credential.https://github.com.helper '!/usr/local/bin/gh auth git-credential'
 printf 'pilot-repo-file\n' > /workspace/pilot-org/pilot-repo/README.md
+echo "PILOT_HOST_FP=`$(ssh-keygen -lf /home/agent/.ssh/sshd_host_ed25519_key.pub)"
 echo SEEDED_V010
 "@
-    $null = Invoke-CheckedDocker @('run', '--rm', '-v', "${upgradeHomeVol}:/home/agent", '-v', "${upgradeWorkVol}:/workspace", $ImageTag, 'bash', '-lc', ($seedV010Script -replace "`r", ''))
+    $seedV010Out = (Invoke-CheckedDocker @('run', '--rm', '-v', "${upgradeHomeVol}:/home/agent", '-v', "${upgradeWorkVol}:/workspace", '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', ($seedV010Script -replace "`r", ''))) -join "`n"
+    $pilotHostFp = ([regex]::Match($seedV010Out, '(?m)^PILOT_HOST_FP=(.+)$')).Groups[1].Value.Trim()
+    Assert-Condition (-not [string]::IsNullOrWhiteSpace($pilotHostFp)) "Seeded v0.1.0 pilot state with root-owned sshd_host_ed25519_key ($pilotHostFp)"
     $null = Invoke-CheckedDocker @(
         'run', '-d',
         '--name', $cUpgrade,
         '--cap-add', 'SYS_CHROOT',
         '--cap-add', 'AUDIT_WRITE',
+        '-e', 'SOVERAIGN_GIT_USER_NAME=Pilot Synth [bot]',
+        '-e', 'SOVERAIGN_GIT_USER_EMAIL=pilot-synth@example.invalid',
         '-e', 'SOVERAIGN_SSH_ENABLED=true',
         '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
         '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
@@ -1435,8 +1482,24 @@ echo SEEDED_V010
         $ImageTag
     )
     Start-Sleep -Seconds 3
-    $upgVerify = (Invoke-CheckedDocker @('exec', $cUpgrade, 'bash', '-lc', 'set -e; test "$(/home/agent/.local/bin/mock-rt)" = "mock-v010-runtime"; grep -Fq "mock-auth" /home/agent/.codex/auth.json; grep -Fq "pilot-synth" /home/agent/.config/gh/hosts.yml; grep -Fq "# pilot custom bashrc" /home/agent/.bashrc; grep -Fq "pilot-repo-file" /workspace/pilot-org/pilot-repo/README.md; test "$(grep -c ssh-ed25519 /home/agent/.ssh/authorized_keys)" -eq 2; echo UPGRADE_V010_OK')) -join "`n"
-    Assert-Condition ($upgVerify -match 'UPGRADE_V010_OK') 'Upgrade from v0.1.0 persistent state preserves runtimes, provider/GitHub auth, dotfiles, repositories, and existing authorized_keys'
+    $upgHostFp = ((Invoke-CheckedDocker @('exec', $cUpgrade, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    Assert-Condition ($upgHostFp -ceq $pilotHostFp) "Upgrade from v0.1.0 pilot preserves sshd_host_ed25519_key identity identically ($upgHostFp)"
+    $upgVerifyScript = @'
+set -euo pipefail
+test "$(/home/agent/.local/bin/mock-rt)" = "mock-v010-runtime"
+grep -Fq "mock-auth" /home/agent/.codex/auth.json
+grep -Fq "pilot-synth" /home/agent/.config/gh/hosts.yml
+grep -Fq "# pilot custom bashrc" /home/agent/.bashrc
+grep -Fq "pilot-repo-file" /workspace/pilot-org/pilot-repo/README.md
+test "$(grep -c ssh-ed25519 /home/agent/.ssh/authorized_keys)" -eq 2
+test "$(git config --global --get user.name)" = "Pilot Synth [bot]"
+test "$(git config --global --get user.email)" = "pilot-synth@example.invalid"
+test "$(git config --global --get alias.bot)" = '!git -c user.name="Pilot Synth [bot]" -c user.email="pilot-synth@example.invalid"'
+git config --global --get-all credential.https://github.com.helper | grep -Fq "gh auth git-credential"
+echo UPGRADE_V010_OK
+'@ -replace "`r", ''
+    $upgVerify = (Invoke-CheckedDocker @('exec', $cUpgrade, 'bash', '-lc', $upgVerifyScript)) -join "`n"
+    Assert-Condition ($upgVerify -match 'UPGRADE_V010_OK') 'Upgrade from v0.1.0 persistent state preserves runtimes, provider/GitHub auth, Git identity/helpers, dotfiles, repositories, and existing authorized_keys'
 
     # Backup & isolated restore drill
     $null = Invoke-CheckedDocker @('stop', '-t', '5', $cUpgrade)

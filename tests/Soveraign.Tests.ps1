@@ -226,6 +226,9 @@ Describe 'Codebelt Agentic skills provisioning contract' {
         $script:SkillsSync | Should -Match '\bflock\b'
         $script:SkillsSync | Should -Match 'has_active_runtime_process'
         $script:SkillsSync | Should -Match 'skills add'
+        $script:SkillsSync | Should -Match 'read_adoptable_lockfile_skills'
+        $script:SkillsSync | Should -Match 'symlink_targets_canonical_skill'
+        $script:SkillsSync | Should -Not -Match '(?i)aicia'
     }
 }
 
@@ -682,6 +685,18 @@ exec "$realMv" "`$@"
         $connDoc | Should -Match 'Never enable Tailscale Funnel'
         $connDoc | Should -Match 'Orca'
         $connDoc | Should -Match 'Existing live SSH sessions do not survive Pod or container replacement'
+    }
+
+    It 'documents non-destructive v0.1.0 single-PVC subPath and legacy-selector migration and rollback in kubernetes/README.md' {
+        $k8sReadme = Get-Content -LiteralPath (Join-Path $script:K8sDir 'README.md') -Raw
+        $k8sReadme | Should -Match 'Non-Destructive Migration from a v0\.1\.0 Single-PVC'
+        $k8sReadme | Should -Match 'subPath: home'
+        $k8sReadme | Should -Match 'field is immutable'
+        $k8sReadme | Should -Match 'Path A: Static Local `Retain` PV'
+        $k8sReadme | Should -Match 'Path B: Dynamic / Non-Local Single `subPath` PVC'
+        $k8sReadme | Should -Match 'sshd_host_\*_key'
+        $k8sReadme | Should -Match 'Deterministic Rollback'
+        $k8sReadme | Should -Not -Match '(?i)aicia'
     }
 }
 
