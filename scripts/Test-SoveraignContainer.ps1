@@ -944,17 +944,38 @@ grep -Fq '# Operator Owned' "$MOCK_HOME/.agents/skills/colliding-skill/SKILL.md"
 ! jq -e '.managedSkills | has("colliding-skill")' "$STATE_JSON" >/dev/null
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
-# Verify unmanaged runtime symlink pointing outside ~/.agents/skills is preserved by reconcile
+# Verify unmanaged runtime symlinks (both outside ~/.agents/skills and pointing to another canonical skill) are preserved by reconcile
 mkdir -p "$MOCK_HOME/.copilot/skills"
 rm -f "$MOCK_HOME/.copilot/skills/brand-new-skill"
 ln -s "$WORK_TMP/op-rt-skill" "$MOCK_HOME/.copilot/skills/brand-new-skill"
 HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null 2>&1
 test "$(readlink "$MOCK_HOME/.copilot/skills/brand-new-skill")" = "$WORK_TMP/op-rt-skill"
+ln -sfn "$MOCK_HOME/.agents/skills/my-custom-skill" "$MOCK_HOME/.copilot/skills/brand-new-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null 2>&1
+test "$(readlink "$MOCK_HOME/.copilot/skills/brand-new-skill")" = "$MOCK_HOME/.agents/skills/my-custom-skill"
 rm -f "$MOCK_HOME/.copilot/skills/brand-new-skill"
 HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null
 
+# 8b. Runtime-local non-symlink copy of a newly added skill is preserved and skipped without rolling back the catalogue
+mkdir -p "$MOCK_HOME/.claude/skills/rt-colliding-skill" "$UPSTREAM/skills/rt-colliding-skill" "$UPSTREAM/skills/rt-peer-skill"
+printf -- '---\nname: rt-colliding-skill\ndescription: Operator runtime copy\n---\n# Operator Runtime Copy\n' > "$MOCK_HOME/.claude/skills/rt-colliding-skill/SKILL.md"
+printf -- '---\nname: rt-colliding-skill\ndescription: Upstream colliding skill\n---\n# Upstream RT Version\n' > "$UPSTREAM/skills/rt-colliding-skill/SKILL.md"
+printf -- '---\nname: rt-peer-skill\ndescription: Peer skill\n---\n# Peer\n' > "$UPSTREAM/skills/rt-peer-skill/SKILL.md"
+git -C "$UPSTREAM" add -A
+git -C "$UPSTREAM" commit -m "v4b-rt-collision" >/dev/null
+SHA_V4B="$(git -C "$UPSTREAM" rev-parse HEAD)"
+
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills refresh >/dev/null 2>&1
+test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V4B"
+grep -Fq '# Operator Runtime Copy' "$MOCK_HOME/.claude/skills/rt-colliding-skill/SKILL.md"
+test ! -e "$MOCK_HOME/.agents/skills/rt-colliding-skill"
+! jq -e '.managedSkills | has("rt-colliding-skill")' "$STATE_JSON" >/dev/null
+test -f "$MOCK_HOME/.agents/skills/rt-peer-skill/SKILL.md"
+test -L "$MOCK_HOME/.claude/skills/rt-peer-skill"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
 # 9. Post-commit verification failure (e.g., runtime-local non-symlink copy diverging on upstream update)
-#    rolls back canonical skills, state file, and runtime links to last known-good revision
+#    emits diagnostic detail and rolls back canonical skills, state file, and runtime links to last known-good revision
 rm -f "$MOCK_HOME/.claude/skills/sample-skill"
 cp -a "$MOCK_HOME/.agents/skills/sample-skill" "$MOCK_HOME/.claude/skills/sample-skill"
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
@@ -965,11 +986,13 @@ printf -- '---\nname: rolled-back-skill\ndescription: Should roll back\n---\n# R
 git -C "$UPSTREAM" add -A
 git -C "$UPSTREAM" commit -m "v5-verify-rollback" >/dev/null
 
-if HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills refresh >/dev/null 2>&1; then
+ROLLBACK_ERR="$WORK_TMP/rollback.err"
+if HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills refresh >/dev/null 2>"$ROLLBACK_ERR"; then
     echo "UNEXPECTED_VERIFY_ROLLBACK_SUCCESS" >&2
     exit 1
 fi
-test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V4"
+grep -Fq 'VERIFY FAILED:' "$ROLLBACK_ERR"
+test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V4B"
 test "$(jq -r '.lastStatus' "$STATE_JSON")" = "failed"
 ! grep -Fq '# Sample v5' "$MOCK_HOME/.agents/skills/sample-skill/SKILL.md"
 test ! -e "$MOCK_HOME/.agents/skills/rolled-back-skill"
@@ -978,10 +1001,28 @@ HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 rm -rf "$MOCK_HOME/.claude/skills/sample-skill"
 HOME="$MOCK_HOME" soveraign-sync-skills reconcile >/dev/null
 
-# 10. Offline --initial reconciles a newly installed runtime without contacting upstream
+# 10. Offline --initial reconciles a newly installed runtime without contacting upstream,
+#     propagates reconciliation failure, and distinguishes lock contention (exit 75) from success
 rm -rf "$MOCK_HOME/.config/opencode/skills"
 mkdir -p "$MOCK_HOME/.config/opencode"
 HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$WORK_TMP/unreachable-offline-repo" SOVERAIGN_SKILLS_MAX_RETRIES=0 soveraign-sync-skills sync --initial >/dev/null
+test -L "$MOCK_HOME/.config/opencode/skills/agent-smith"
+HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
+
+# 10b. Lock contention on --offline-only --non-blocking returns exit code 75 (not 0)
+LOCK_RC=0
+flock "$MOCK_HOME/.config/soveraign/skills.lock" bash -c 'HOME="$1" soveraign-sync-skills sync --initial --offline-only --non-blocking >/dev/null 2>&1' _ "$MOCK_HOME" || LOCK_RC=$?
+test "$LOCK_RC" -eq 75
+
+# 10c. Offline --initial propagates reconciliation failure instead of reporting success
+rm -rf "$MOCK_HOME/.config/opencode/skills"
+touch "$MOCK_HOME/.config/opencode/skills"
+if HOME="$MOCK_HOME" soveraign-sync-skills sync --initial --offline-only >/dev/null 2>&1; then
+    echo "UNEXPECTED_OFFLINE_RECONCILE_SUCCESS" >&2
+    exit 1
+fi
+rm -f "$MOCK_HOME/.config/opencode/skills"
+HOME="$MOCK_HOME" soveraign-sync-skills sync --initial --offline-only >/dev/null
 test -L "$MOCK_HOME/.config/opencode/skills/agent-smith"
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
@@ -1446,6 +1487,25 @@ echo RESTORED_OK
         $ImageTag, 'bash', '-lc', 'set -e; test "$(stat -c %u:%g /home/agent /workspace /home/agent/.cache | tr "\n" " ")" = "1000:1000 1000:1000 1000:1000 "; test -f /home/agent/.config/soveraign/identity.env; touch /workspace/writable-ok /home/agent/.cache/writable-ok; echo ROOT_PVC_INIT_OK'
     )) -join "`n"
     Assert-Condition ($rootMntOut -match 'ROOT_PVC_INIT_OK') 'Entrypoint initializes root-owned empty persistent home, workspace, and cache mounts to 1000:1000 without privileged init containers'
+
+    # Symlinked ~/.cache must never cause privileged chown to dereference and modify an arbitrary root-owned directory
+    $symlinkCacheScript = @'
+set -euo pipefail
+sudo -n mkdir -p /tmp/root-only-target
+sudo -n chown 0:0 /tmp/root-only-target
+ln -s /tmp/root-only-target "$HOME/.cache"
+/usr/local/bin/soveraign-entrypoint true
+test "$(stat -c %u:%g /tmp/root-only-target)" = "0:0"
+echo SYMLINK_CACHE_SAFE_OK
+'@ -replace "`r", ''
+    $symlinkCacheOut = (Invoke-CheckedDocker @(
+        'run', '--rm',
+        '--tmpfs', '/home/agent:uid=1000,gid=1000,mode=0755',
+        '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
+        '--entrypoint', '/bin/bash',
+        $ImageTag, '-lc', $symlinkCacheScript
+    )) -join "`n"
+    Assert-Condition ($symlinkCacheOut -match 'SYMLINK_CACHE_SAFE_OK') 'Entrypoint mount ownership repair refuses to follow symlinked ~/.cache onto arbitrary directories'
 
     # 14g. Docker Compose deployment parity (named volumes, configurable SSH host port & loopback bind, Git identity + bot alias, replacement persistence)
     $composePort = Get-Random -Minimum 24000 -Maximum 39000
