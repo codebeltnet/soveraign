@@ -614,11 +614,13 @@ for stale in "${MANAGED_MANIFESTS[@]}"; do
 done
 
 # Stage every rendered manifest as a hidden temporary file (an extension kubectl apply -f
-# ignores) and back up existing managed files that will be replaced or removed before
-# touching any live file. If committing or removing a stale manifest fails partway through,
-# roll back all earlier changes so --output-dir never ends up with a partial render.
+# ignores) without following pre-existing symlinks or clobbering existing staging/backup
+# files, then commit using tracked rename-based backups (which also work for unreadable
+# existing files in a writable directory). If committing or removing a stale manifest fails
+# partway through, roll back all earlier changes so --output-dir never ends up partial.
 declare -A STAGED=()
 declare -A BACKUPS=()
+declare -A HAD_BACKUP=()
 COMMITTED=()
 REMOVED_STALE=()
 
@@ -631,12 +633,12 @@ fi
 cleanup_temp_files() {
     local p
     for p in ${STAGED[@]+"${STAGED[@]}"}; do
-        if [[ ! -d "${p}" ]]; then
+        if [[ ! -d "${p}" || -L "${p}" ]]; then
             rm -f -- "${p}" 2>/dev/null || true
         fi
     done
     for p in ${BACKUPS[@]+"${BACKUPS[@]}"}; do
-        if [[ ! -d "${p}" ]]; then
+        if [[ ! -d "${p}" || -L "${p}" ]]; then
             rm -f -- "${p}" 2>/dev/null || true
         fi
     done
@@ -646,25 +648,23 @@ rollback_commit() {
     local rollback_failed="false"
     local name dst_path backup_path p
 
-    for name in ${REMOVED_STALE[@]+"${REMOVED_STALE[@]}"}; do
-        dst_path="${RESOLVED_OUTPUT_DIR}/${name}"
-        backup_path="${BACKUPS[${name}]}"
-        if [[ -d "${dst_path}" ]] || ! mv -f ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${backup_path}" "${dst_path}"; then
-            echo "Error: Failed to restore removed manifest '${dst_path}' from backup '${backup_path}'." >&2
-            rollback_failed="true"
-        fi
-    done
-
-    for name in ${COMMITTED[@]+"${COMMITTED[@]}"}; do
-        dst_path="${RESOLVED_OUTPUT_DIR}/${name}"
-        if [[ -n "${BACKUPS[${name}]+set}" ]]; then
+    if (( ${#BACKUPS[@]} > 0 )); then
+        for name in "${!BACKUPS[@]}"; do
+            dst_path="${RESOLVED_OUTPUT_DIR}/${name}"
             backup_path="${BACKUPS[${name}]}"
-            if [[ -d "${dst_path}" ]] || ! mv -f ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${backup_path}" "${dst_path}"; then
+            if [[ -d "${dst_path}" && ! -L "${dst_path}" ]] || ! mv -f ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${backup_path}" "${dst_path}"; then
                 echo "Error: Failed to restore previous manifest '${dst_path}' from backup '${backup_path}'." >&2
                 rollback_failed="true"
+            else
+                unset "BACKUPS[${name}]"
             fi
-        else
-            if [[ -d "${dst_path}" ]] || ! rm -f -- "${dst_path}"; then
+        done
+    fi
+
+    for name in ${COMMITTED[@]+"${COMMITTED[@]}"}; do
+        if [[ -z "${HAD_BACKUP[${name}]+set}" ]]; then
+            dst_path="${RESOLVED_OUTPUT_DIR}/${name}"
+            if [[ -d "${dst_path}" && ! -L "${dst_path}" ]] || ! rm -f -- "${dst_path}"; then
                 echo "Error: Failed to remove newly committed manifest '${dst_path}' during rollback." >&2
                 rollback_failed="true"
             fi
@@ -672,13 +672,13 @@ rollback_commit() {
     done
 
     for p in ${STAGED[@]+"${STAGED[@]}"}; do
-        if [[ ! -d "${p}" ]]; then
+        if [[ ! -d "${p}" || -L "${p}" ]]; then
             rm -f -- "${p}" 2>/dev/null || true
         fi
     done
     if [[ "${rollback_failed}" == "false" ]]; then
         for p in ${BACKUPS[@]+"${BACKUPS[@]}"}; do
-            if [[ ! -d "${p}" ]]; then
+            if [[ ! -d "${p}" || -L "${p}" ]]; then
                 rm -f -- "${p}" 2>/dev/null || true
             fi
         done
@@ -689,40 +689,65 @@ rollback_commit() {
 
 for m in "${MANIFESTS[@]}"; do
     staged_path="${RESOLVED_OUTPUT_DIR}/.${m}.$$.tmp"
-    if [[ -d "${staged_path}" ]]; then
+    if [[ -e "${staged_path}" || -L "${staged_path}" ]]; then
         cleanup_temp_files
-        die "Failed to write rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}': staging path '${staged_path}' is a directory. Existing files were left unchanged."
+        if [[ -d "${staged_path}" && ! -L "${staged_path}" ]]; then
+            die "Failed to write rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}': staging path '${staged_path}' is a directory. Existing files were left unchanged."
+        fi
+        die "Failed to write rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}': staging path '${staged_path}' already exists. Existing files were left unchanged."
     fi
+    if ! ( set -C; : > "${staged_path}" ); then
+        cleanup_temp_files
+        die "Failed to create staging file '${staged_path}' in '${RESOLVED_OUTPUT_DIR}'. Existing files were left unchanged."
+    fi
+    STAGED["${m}"]="${staged_path}"
     if ! printf '%s\n' "${RENDERED[${m}]}" > "${staged_path}"; then
-        rm -f -- "${staged_path}" 2>/dev/null || true
         cleanup_temp_files
         die "Failed to write rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}'. Existing files were left unchanged."
     fi
-    STAGED["${m}"]="${staged_path}"
 done
 
 BACKUP_TARGETS=("${MANIFESTS[@]}" ${STALE_MANIFESTS[@]+"${STALE_MANIFESTS[@]}"})
 for m in "${BACKUP_TARGETS[@]}"; do
     dst_path="${RESOLVED_OUTPUT_DIR}/${m}"
+    if [[ -d "${dst_path}" && ! -L "${dst_path}" ]]; then
+        cleanup_temp_files
+        die "Cannot commit rendered manifest '${m}': destination '${dst_path}' is a directory. Existing files were left unchanged."
+    fi
     if [[ -e "${dst_path}" || -L "${dst_path}" ]]; then
         backup_path="${RESOLVED_OUTPUT_DIR}/.${m}.$$.bak"
-        if [[ -d "${backup_path}" ]]; then
+        if [[ -e "${backup_path}" || -L "${backup_path}" ]]; then
             cleanup_temp_files
-            die "Failed to back up existing manifest '${m}' in '${RESOLVED_OUTPUT_DIR}': backup path '${backup_path}' is a directory. Existing files were left unchanged."
+            if [[ -d "${backup_path}" && ! -L "${backup_path}" ]]; then
+                die "Failed to back up existing manifest '${m}' in '${RESOLVED_OUTPUT_DIR}': backup path '${backup_path}' is a directory. Existing files were left unchanged."
+            fi
+            die "Failed to back up existing manifest '${m}' in '${RESOLVED_OUTPUT_DIR}': backup path '${backup_path}' already exists. Existing files were left unchanged."
         fi
-        rm -f -- "${backup_path}" 2>/dev/null || true
-        if ! cp -pP -- "${dst_path}" "${backup_path}"; then
-            rm -f -- "${backup_path}" 2>/dev/null || true
-            cleanup_temp_files
-            die "Failed to back up existing manifest '${m}' in '${RESOLVED_OUTPUT_DIR}'. Existing files were left unchanged."
-        fi
-        BACKUPS["${m}"]="${backup_path}"
     fi
 done
 
 for m in "${MANIFESTS[@]}"; do
     dst_path="${RESOLVED_OUTPUT_DIR}/${m}"
-    if [[ -d "${dst_path}" ]] || ! mv -f ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${STAGED[${m}]}" "${dst_path}"; then
+    if [[ -d "${dst_path}" && ! -L "${dst_path}" ]]; then
+        if rollback_commit; then
+            die "Failed to commit rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}'. Previous files were restored."
+        else
+            die "Failed to commit rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}', and rollback was incomplete. Inspect '${RESOLVED_OUTPUT_DIR}' and any remaining .*.$$.bak files."
+        fi
+    fi
+    if [[ -e "${dst_path}" || -L "${dst_path}" ]]; then
+        backup_path="${RESOLVED_OUTPUT_DIR}/.${m}.$$.bak"
+        if [[ -e "${backup_path}" || -L "${backup_path}" ]] || ! mv ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${dst_path}" "${backup_path}"; then
+            if rollback_commit; then
+                die "Failed to back up existing manifest '${m}' in '${RESOLVED_OUTPUT_DIR}'. Previous files were restored."
+            else
+                die "Failed to back up existing manifest '${m}' in '${RESOLVED_OUTPUT_DIR}', and rollback was incomplete. Inspect '${RESOLVED_OUTPUT_DIR}' and any remaining .*.$$.bak files."
+            fi
+        fi
+        BACKUPS["${m}"]="${backup_path}"
+        HAD_BACKUP["${m}"]=1
+    fi
+    if ! mv -f ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${STAGED[${m}]}" "${dst_path}"; then
         if rollback_commit; then
             die "Failed to commit rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}'. Previous files were restored."
         else
@@ -735,13 +760,16 @@ done
 
 for stale in ${STALE_MANIFESTS[@]+"${STALE_MANIFESTS[@]}"}; do
     stale_path="${RESOLVED_OUTPUT_DIR}/${stale}"
-    if ! rm -f -- "${stale_path}"; then
+    backup_path="${RESOLVED_OUTPUT_DIR}/.${stale}.$$.bak"
+    if [[ -e "${backup_path}" || -L "${backup_path}" ]] || ! mv ${MV_EXTRA_FLAGS[@]+"${MV_EXTRA_FLAGS[@]}"} -- "${stale_path}" "${backup_path}"; then
         if rollback_commit; then
             die "Failed to remove stale managed manifest '${stale_path}'. Previous files were restored."
         else
             die "Failed to remove stale managed manifest '${stale_path}', and rollback was incomplete. Inspect '${RESOLVED_OUTPUT_DIR}' and any remaining .*.$$.bak files."
         fi
     fi
+    BACKUPS["${stale}"]="${backup_path}"
+    HAD_BACKUP["${stale}"]=1
     REMOVED_STALE+=("${stale}")
 done
 

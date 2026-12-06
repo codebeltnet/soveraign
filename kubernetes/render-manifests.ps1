@@ -485,6 +485,14 @@ $removeTempFiles = {
     }
 }
 
+function Test-AnyPathEntry {
+    param([Parameter(Mandatory)][string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        return $true
+    }
+    return ($null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue))
+}
+
 $backupTargets = [System.Collections.Generic.List[string]]::new()
 foreach ($fileName in $renderedContents.Keys) { $backupTargets.Add($fileName) }
 foreach ($staleName in $staleManifestNames) { $backupTargets.Add($staleName) }
@@ -492,22 +500,35 @@ foreach ($staleName in $staleManifestNames) { $backupTargets.Add($staleName) }
 try {
     foreach ($fileName in $renderedContents.Keys) {
         $stagedPath = Join-Path $fullOutputDir ".$fileName.$PID.tmp"
-        if (Test-Path -LiteralPath $stagedPath -PathType Container) {
-            throw "Failed to write rendered manifest '$fileName' into '$fullOutputDir': staging path '$stagedPath' is a directory. Existing files were left unchanged."
+        if (Test-AnyPathEntry -Path $stagedPath) {
+            if (Test-Path -LiteralPath $stagedPath -PathType Container) {
+                throw "Failed to write rendered manifest '$fileName' into '$fullOutputDir': staging path '$stagedPath' is a directory. Existing files were left unchanged."
+            }
+            throw "Failed to write rendered manifest '$fileName' into '$fullOutputDir': staging path '$stagedPath' already exists. Existing files were left unchanged."
         }
+        $fs = [System.IO.File]::Open($stagedPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         $stagedPaths[$fileName] = $stagedPath
-        [System.IO.File]::WriteAllText($stagedPath, $renderedContents[$fileName], $utf8NoBom)
+        $writer = [System.IO.StreamWriter]::new($fs, $utf8NoBom)
+        try {
+            $writer.Write($renderedContents[$fileName])
+        }
+        finally {
+            $writer.Dispose()
+        }
     }
 
     foreach ($fileName in $backupTargets) {
         $dstPath = Join-Path $fullOutputDir $fileName
         if (Test-Path -LiteralPath $dstPath -PathType Leaf) {
             $backupPath = Join-Path $fullOutputDir ".$fileName.$PID.bak"
-            if (Test-Path -LiteralPath $backupPath -PathType Container) {
-                throw "Failed to back up existing manifest '$fileName' in '$fullOutputDir': backup path '$backupPath' is a directory. Existing files were left unchanged."
+            if (Test-AnyPathEntry -Path $backupPath) {
+                if (Test-Path -LiteralPath $backupPath -PathType Container) {
+                    throw "Failed to back up existing manifest '$fileName' in '$fullOutputDir': backup path '$backupPath' is a directory. Existing files were left unchanged."
+                }
+                throw "Failed to back up existing manifest '$fileName' in '$fullOutputDir': backup path '$backupPath' already exists. Existing files were left unchanged."
             }
+            [System.IO.File]::Copy($dstPath, $backupPath, $false)
             $backupPaths[$fileName] = $backupPath
-            [System.IO.File]::Copy($dstPath, $backupPath, $true)
         }
     }
 }
@@ -579,11 +600,11 @@ catch {
 
 foreach ($staleName in $removedStaleNames) {
     $stalePath = Join-Path $fullOutputDir $staleName
-    Write-Host "Removed stale managed manifest '$stalePath' not produced by this render."
+    Write-Output "Removed stale managed manifest '$stalePath' not produced by this render."
 }
 
-Write-Host "Rendered $($renderedPaths.Count) Kubernetes manifest(s) into '$fullOutputDir':"
+Write-Output "Rendered $($renderedPaths.Count) Kubernetes manifest(s) into '$fullOutputDir':"
 foreach ($p in $renderedPaths) {
-    Write-Host "  - $p"
+    Write-Output "  - $p"
 }
-Write-Host 'Inspect the rendered YAML files before applying them with kubectl apply.'
+Write-Output 'Inspect the rendered YAML files before applying them with kubectl apply.'
