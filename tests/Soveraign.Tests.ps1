@@ -455,6 +455,11 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         $ls | Should -Match 'storageClassName:\s*"nfs\.csi\.k8s\.io"'
         $ls | Should -Match 'path:\s*"/srv/soveraign/a/home"'
 
+        foreach ($quantity in '1n', '250000000n', '1u', '500000u', '500m', '1k') {
+            & $script:RenderPs1 -OutputDir (Join-Path $TestDrive 'k8s-valid-quantity') -CpuRequest $quantity | Out-Null
+            (Get-Content -LiteralPath (Join-Path $TestDrive 'k8s-valid-quantity/soveraign.yml') -Raw) | Should -Match ('cpu:\s*"{0}"' -f [regex]::Escape($quantity)) -Because $quantity
+        }
+
         foreach ($address in '0.0.0.0', '::', '::2', '::ffff:10.0.0.1', '2001:db8::1', '1::1.2.3.4') {
             & $script:RenderPs1 -OutputDir (Join-Path $TestDrive 'k8s-valid-listen') -EnableSsh -IncludeSshService -SshListenAddress $address | Out-Null
         }
@@ -467,12 +472,30 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         Set-Content -LiteralPath (Join-Path $outDir 'ssh-service-tailscale.yml') -Value 'stale'
         Set-Content -LiteralPath (Join-Path $outDir 'operator-notes.txt') -Value 'keep'
 
-        # A failed render must not remove anything.
+        $preexisting = @('configmap.yml', 'local-storage.yml', 'operator-notes.txt', 'soveraign.yml', 'ssh-service-tailscale.yml', 'ssh-service.yml')
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | ForEach-Object Name | Sort-Object) | Should -Be $preexisting
+        $preexistingHashes = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object Hash)
+
+        # A failed render must not remove, alter, or leave staged files behind.
         { & $script:RenderPs1 -OutputDir $outDir -ImageVersion '0.1.1-01' } | Should -Throw '*exact semantic version*'
-        Test-Path -LiteralPath (Join-Path $outDir 'ssh-service.yml') | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | ForEach-Object Name | Sort-Object) | Should -Be $preexisting
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object Hash) | Should -Be $preexistingHashes
 
         & $script:RenderPs1 -OutputDir $outDir
-        @(Get-ChildItem -LiteralPath $outDir -File | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+    }
+
+    It 'keeps every existing file when staging a rendered manifest fails' {
+        $outDir = Join-Path $TestDrive 'k8s-staging-failure'
+        & $script:RenderPs1 -OutputDir $outDir -EnableSsh -SshListenAddress '0.0.0.0' -IncludeSshService | Out-Null
+        $before = @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash })
+
+        # The renderer runs in this process, so a directory squatting on the staged path of
+        # soveraign.yml (written after configmap.yml) makes that staged write fail.
+        New-Item -ItemType Directory -Path (Join-Path $outDir ".soveraign.yml.$PID.tmp") -Force | Out-Null
+
+        { & $script:RenderPs1 -OutputDir $outDir } | Should -Throw
+        @(Get-ChildItem -LiteralPath $outDir -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.Path), $_.Hash }) | Should -Be $before
     }
 
     It 'keeps the Bash renderer behaviourally equivalent to the PowerShell renderer' -Skip:(-not ($IsLinux -or $IsMacOS)) {
@@ -494,7 +517,29 @@ Describe 'Declarative Kubernetes manifests and render script contract' {
         Set-Content -LiteralPath (Join-Path $shOut 'operator-notes.txt') -Value 'keep'
         & bash $renderSh --output-dir $shOut | Out-Null
         $LASTEXITCODE | Should -Be 0
-        @(Get-ChildItem -LiteralPath $shOut -File | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+        @(Get-ChildItem -LiteralPath $shOut -File -Force | ForEach-Object Name | Sort-Object) | Should -Be @('configmap.yml', 'operator-notes.txt', 'soveraign.yml')
+
+        # Decimal SI suffixes n and u are valid Kubernetes quantities in both renderers.
+        foreach ($quantity in '1n', '1u') {
+            $shQ = Join-Path $TestDrive "parity-sh-$quantity"
+            $psQ = Join-Path $TestDrive "parity-ps-$quantity"
+            & bash $renderSh --output-dir $shQ --cpu-request $quantity | Out-Null
+            $LASTEXITCODE | Should -Be 0 -Because $quantity
+            & $script:RenderPs1 -OutputDir $psQ -CpuRequest $quantity | Out-Null
+            (Get-Content -LiteralPath (Join-Path $shQ 'soveraign.yml') -Raw) | Should -BeExactly (Get-Content -LiteralPath (Join-Path $psQ 'soveraign.yml') -Raw) -Because $quantity
+        }
+
+        # A failed staged write (read-only output directory; root bypasses this, so skip there)
+        # leaves every existing file unchanged instead of deleting stale manifests first.
+        if ((& id -u) -ne '0') {
+            $shFail = Join-Path $TestDrive 'parity-sh-staging-failure'
+            & bash $renderSh --output-dir $shFail --enable-ssh --ssh-listen-address '0.0.0.0' --include-ssh-service | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $before = @(Get-ChildItem -LiteralPath $shFail -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f $_.Path, $_.Hash })
+            & bash -c 'chmod a-w "$1" && bash "$2" --output-dir "$1" 2>/dev/null; status=$?; chmod u+w "$1"; exit $status' _ $shFail $renderSh | Out-Null
+            $LASTEXITCODE | Should -Not -Be 0
+            @(Get-ChildItem -LiteralPath $shFail -File -Force | Sort-Object Name | Get-FileHash | ForEach-Object { '{0}={1}' -f $_.Path, $_.Hash }) | Should -Be $before
+        }
 
         $rejected = @(
             @('--ssh-listen-address', '999.999.999.999'),

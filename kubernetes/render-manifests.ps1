@@ -132,7 +132,7 @@ function Assert-KubernetesQuantity {
     )
     # Kubernetes quantity grammar without a sign: <number><suffix>, where the suffix is a
     # binary SI suffix, a decimal SI suffix, or a decimal exponent (e/E followed by a signed integer).
-    if ($Value -cnotmatch '^([0-9]+(\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E|[eE][-+]?[0-9]+)?$') {
+    if ($Value -cnotmatch '^([0-9]+(\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E|[eE][-+]?[0-9]+)?$') {
         throw "Invalid $Name '$Value'. Expected a non-negative Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi, 1e3)."
     }
 }
@@ -445,19 +445,38 @@ foreach ($fileName in $manifestsToRender) {
     $renderedContents[$fileName] = $rendered
 }
 
+# Stage every rendered manifest as a hidden temporary file (an extension kubectl apply -f
+# ignores) before touching existing files. Only when all staged writes succeed are they
+# renamed into place, and only then are stale managed manifests removed, so a failed write
+# never leaves OutputDir with stale resources already deleted or a partial render.
+$stagedPaths = [ordered]@{}
+try {
+    foreach ($fileName in $renderedContents.Keys) {
+        $stagedPath = Join-Path $fullOutputDir ".$fileName.$PID.tmp"
+        $stagedPaths[$fileName] = $stagedPath
+        [System.IO.File]::WriteAllText($stagedPath, $renderedContents[$fileName], $utf8NoBom)
+    }
+}
+catch {
+    foreach ($stagedPath in $stagedPaths.Values) {
+        Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+    }
+    throw
+}
+
+$renderedPaths = [System.Collections.Generic.List[string]]::new()
+foreach ($fileName in $stagedPaths.Keys) {
+    $dstPath = Join-Path $fullOutputDir $fileName
+    Move-Item -LiteralPath $stagedPaths[$fileName] -Destination $dstPath -Force
+    $renderedPaths.Add($dstPath)
+}
+
 foreach ($staleName in $managedManifestNames) {
     $stalePath = Join-Path $fullOutputDir $staleName
     if (-not $renderedContents.Contains($staleName) -and (Test-Path -LiteralPath $stalePath -PathType Leaf)) {
         Remove-Item -LiteralPath $stalePath -Force
         Write-Host "Removed stale managed manifest '$stalePath' not produced by this render."
     }
-}
-
-$renderedPaths = [System.Collections.Generic.List[string]]::new()
-foreach ($fileName in $renderedContents.Keys) {
-    $dstPath = Join-Path $fullOutputDir $fileName
-    [System.IO.File]::WriteAllText($dstPath, $renderedContents[$fileName], $utf8NoBom)
-    $renderedPaths.Add($dstPath)
 }
 
 Write-Host "Rendered $($renderedPaths.Count) Kubernetes manifest(s) into '$fullOutputDir':"

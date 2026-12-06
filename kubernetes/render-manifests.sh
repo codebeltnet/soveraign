@@ -239,7 +239,7 @@ assert_k8s_quantity() {
     local name="$1" value="$2"
     # Kubernetes quantity grammar without a sign: <number><suffix>, where the suffix is a
     # binary SI suffix, a decimal SI suffix, or a decimal exponent (e/E followed by a signed integer).
-    if [[ ! "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E|[eE][-+]?[0-9]+)?$ ]]; then
+    if [[ ! "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)(Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E|[eE][-+]?[0-9]+)?$ ]]; then
         die "Invalid ${name} '${value}'. Expected a non-negative Kubernetes resource quantity (for example 500m, 2, 1Gi, 50Gi, 1e3)."
     fi
 }
@@ -593,16 +593,35 @@ for m in "${MANIFESTS[@]}"; do
     RENDERED["${m}"]="$(render_template "${m}")" || exit 1
 done
 
+# Stage every rendered manifest as a hidden temporary file (an extension kubectl apply -f
+# ignores) before touching existing files. Only when all staged writes succeed are they
+# renamed into place, and only then are stale managed manifests removed, so a failed write
+# never leaves --output-dir with stale resources already deleted or a partial render.
+declare -A STAGED=()
+cleanup_staged() {
+    local staged_path
+    for staged_path in "${STAGED[@]}"; do
+        rm -f -- "${staged_path}"
+    done
+}
+for m in "${MANIFESTS[@]}"; do
+    STAGED["${m}"]="${RESOLVED_OUTPUT_DIR}/.${m}.$$.tmp"
+    if ! printf '%s\n' "${RENDERED[${m}]}" > "${STAGED[${m}]}"; then
+        cleanup_staged
+        die "Failed to write rendered manifest '${m}' into '${RESOLVED_OUTPUT_DIR}'. Existing files were left unchanged."
+    fi
+done
+
+for m in "${MANIFESTS[@]}"; do
+    mv -f -- "${STAGED[${m}]}" "${RESOLVED_OUTPUT_DIR}/${m}"
+done
+
 for stale in "${MANAGED_MANIFESTS[@]}"; do
     stale_path="${RESOLVED_OUTPUT_DIR}/${stale}"
     if [[ -z "${RENDERED[${stale}]+set}" && ( -f "${stale_path}" || -L "${stale_path}" ) ]]; then
         rm -f -- "${stale_path}"
         echo "Removed stale managed manifest '${stale_path}' not produced by this render."
     fi
-done
-
-for m in "${MANIFESTS[@]}"; do
-    printf '%s\n' "${RENDERED[${m}]}" > "${RESOLVED_OUTPUT_DIR}/${m}"
 done
 
 echo "Rendered ${#MANIFESTS[@]} Kubernetes manifest(s) into '${RESOLVED_OUTPUT_DIR}':"
