@@ -45,11 +45,11 @@ ensure_mount_ownership() {
     uid="$(id -u)"
     gid="$(id -g)"
     for dir in "${HOME}" "${WORKSPACE_DIR}" "${HOME}/.cache"; do
-        if [[ -d "${dir}" && "$(stat -c '%u:%g' "${dir}" 2>/dev/null || echo '')" != "${uid}:${gid}" ]]; then
+        if [[ -d "${dir}" && ! -L "${dir}" && "$(stat -c '%u:%g' "${dir}" 2>/dev/null || echo '')" != "${uid}:${gid}" ]]; then
             sudo -n chown "${uid}:${gid}" "${dir}"
         fi
     done
-    if [[ -d "${HOME}" ]]; then
+    if [[ -d "${HOME}" && ! -L "${HOME}" ]]; then
         chmod go-w "${HOME}" 2>/dev/null || sudo -n chmod go-w "${HOME}"
     fi
 }
@@ -73,7 +73,7 @@ ensure_directories() {
     # `sudo` step or restored from a root-run archive). Reclaim only the directory
     # itself, non-recursively, so the agent can manage authorized_keys and
     # OpenSSH StrictModes accepts it.
-    if [[ "$(stat -c '%u:%g' "${HOME}/.ssh" 2>/dev/null || echo '')" != "$(id -u):$(id -g)" ]]; then
+    if [[ -d "${HOME}/.ssh" && ! -L "${HOME}/.ssh" && "$(stat -c '%u:%g' "${HOME}/.ssh" 2>/dev/null || echo '')" != "$(id -u):$(id -g)" ]]; then
         sudo -n chown "$(id -u):$(id -g)" "${HOME}/.ssh"
     fi
     chmod 0700 "${HOME}/.ssh"
@@ -364,16 +364,21 @@ bootstrap_codebelt_skills() {
 
     # Fast synchronous offline path: when valid skills are already present on
     # persistent storage, reconcile runtime links offline without contacting GitHub.
-    if soveraign-sync-skills sync --initial --offline-only --non-blocking >/dev/null 2>&1; then
+    # Lock contention returns exit code 75 instead of 0 so we never mistake a
+    # concurrent sync (which may fail on an empty home) for a verified install.
+    local offline_rc=0
+    soveraign-sync-skills sync --initial --offline-only --non-blocking >/dev/null 2>&1 || offline_rc=$?
+    if [[ "${offline_rc}" -eq 0 ]]; then
         return 0
     fi
 
-    # Fresh empty persistent home (or invalid state): decouple initial network
-    # provisioning from container and SSH startup so unreachable upstream services
-    # cannot delay SSH availability or Kubernetes readiness. tini (PID 1) reaps
-    # this background subshell cleanly when the bounded sync completes.
+    # Fresh empty persistent home, invalid state, reconciliation failure, or lock
+    # contention: decouple initial provisioning from container and SSH startup so
+    # unreachable upstream services (or waiting for a concurrent sync lock) cannot
+    # delay SSH availability or Kubernetes readiness. tini (PID 1) reaps this
+    # background subshell cleanly when the bounded sync completes.
     (
-        if ! soveraign-sync-skills sync --initial --non-blocking; then
+        if ! soveraign-sync-skills sync --initial; then
             echo "WARNING: Initial Codebelt Agentic skills provisioning did not complete; container startup continues and you can retry with 'soveraign-sync-skills sync'." >&2
         fi
     ) </dev/null &
