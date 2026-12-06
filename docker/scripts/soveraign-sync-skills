@@ -321,12 +321,25 @@ read_state_managed_skills() {
 }
 
 write_state_atomic() {
+    # Every step is checked explicitly: callers use `write_state_atomic ... || ...`,
+    # which disables errexit inside this function, so an unchecked failed or partial
+    # write would otherwise still be renamed over the last known-good state file.
     local json_content="$1"
     local tmp_file
-    mkdir -p "${CONFIG_DIR}"
-    tmp_file="$(mktemp "${CONFIG_DIR}/.skills-state.tmp.XXXXXX")"
-    printf '%s\n' "${json_content}" > "${tmp_file}"
-    mv -f "${tmp_file}" "${STATE_FILE}"
+    mkdir -p "${CONFIG_DIR}" || return 1
+    tmp_file="$(mktemp "${CONFIG_DIR}/.skills-state.tmp.XXXXXX")" || return 1
+    if ! printf '%s\n' "${json_content}" > "${tmp_file}"; then
+        rm -f -- "${tmp_file}"
+        return 1
+    fi
+    if ! jq -e 'type == "object"' "${tmp_file}" >/dev/null 2>&1; then
+        rm -f -- "${tmp_file}"
+        return 1
+    fi
+    if ! mv -f -- "${tmp_file}" "${STATE_FILE}"; then
+        rm -f -- "${tmp_file}"
+        return 1
+    fi
 }
 
 record_failure_state() {
@@ -578,8 +591,8 @@ sync_skills() {
     fi
 
     # Cheap interval gate for automatic refreshes, evaluated before locking or hashing
-    # so it can run on every interactive shell. Both successful checks and failed
-    # attempts advance the gate, so an outage is retried at most once per interval.
+    # so it can run on every interactive shell. Successful checks, failed attempts, and
+    # active-runtime deferrals all advance the gate, so each is retried at most once per interval.
     if [[ "${if_stale}" == "true" && "${force}" != "true" ]]; then
         local gate_interval gate_now gate_last
         gate_interval="$(get_refresh_interval)"
@@ -632,8 +645,15 @@ sync_skills() {
     # Respect the active-runtime boundary for --if-stale (the interval gate ran above).
     if [[ "${if_stale}" == "true" && "${is_valid}" == "true" ]]; then
         if [[ "${force}" != "true" ]] && has_active_runtime_process; then
+            # Advance lastAttemptedEpoch so the interval gate above also throttles deferrals;
+            # otherwise every new interactive shell would lock, scan processes, and rewrite state.
             local deferred
-            deferred="$(jq --arg status "deferred-active-runtime" --arg checked "${now_iso}" '.lastStatus = $status | .lastAttemptedAt = $checked' "${STATE_FILE}")"
+            deferred="$(jq \
+                --arg status "deferred-active-runtime" \
+                --arg checked "${now_iso}" \
+                --argjson epoch "${now_epoch}" \
+                '.lastStatus = $status | .lastAttemptedAt = $checked | .lastAttemptedEpoch = $epoch' \
+                "${STATE_FILE}")"
             write_state_atomic "${deferred}"
             echo "Deferring automatic Codebelt skills refresh while an AI runtime process is active."
             return 0

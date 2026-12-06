@@ -905,15 +905,23 @@ test "$(cat "/proc/$RUNTIME_PID/comm")" = "claude"
 HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS=60 soveraign-sync-skills sync --if-stale >/dev/null
 test "$(jq -r '.lastStatus' "$STATE_JSON")" = "deferred-active-runtime"
 test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V2"
+test "$(jq -r '.lastAttemptedEpoch' "$STATE_JSON")" -gt 0
 if grep -Fq '# Agent Smith v3' "$MOCK_HOME/.agents/skills/agent-smith/SKILL.md"; then
     echo "UNEXPECTED_REFRESH_DURING_ACTIVE_RUNTIME" >&2
     exit 1
 fi
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
-# 7. Once the runtime exits, the same stale automatic refresh proceeds
+# 6b. A deferral advances the interval gate: further shells within the interval do not
+# lock, scan processes, or rewrite state (an atomic rewrite would replace the inode).
+DEFERRED_INODE="$(stat -c %i "$STATE_JSON")"
+HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS=60 soveraign-sync-skills sync --if-stale >/dev/null
+test "$(stat -c %i "$STATE_JSON")" = "$DEFERRED_INODE"
+
+# 7. Once the runtime exits and the interval has elapsed, the same stale automatic refresh proceeds
 kill "$RUNTIME_PID"
 wait "$RUNTIME_PID" 2>/dev/null || true
+jq '.lastCheckedEpoch = 0 | .lastAttemptedEpoch = 0' "$STATE_JSON" > "$STATE_JSON.tmp" && mv "$STATE_JSON.tmp" "$STATE_JSON"
 HOME="$MOCK_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS=60 soveraign-sync-skills sync --if-stale >/dev/null
 test "$(jq -r '.commit' "$STATE_JSON")" = "$SHA_V3"
 grep -Fq '# Agent Smith v3' "$MOCK_HOME/.agents/skills/agent-smith/SKILL.md"
