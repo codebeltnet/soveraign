@@ -1308,9 +1308,11 @@ echo "SSH_REPLACEMENT_OK"
     $sshReOut = (Invoke-ContainerBash -ContainerName $cSsh2 -Script $sshReconnectScript) -join "`n"
     Assert-Condition ($sshReOut -match 'SSH_REPLACEMENT_OK') 'SSH reconnects strictly with pre-replacement known_hosts and preserves both declarative and manually added authorized_keys'
 
-    # Legacy pilot host key preservation
+    # Legacy pilot host key preservation (including importing missing key types alongside an existing canonical key)
     $null = Invoke-CheckedDocker @('volume', 'create', $legacyHomeVol)
-    $legacyFp = ((Invoke-CheckedDocker @('run', '--rm', '-v', "${legacyHomeVol}:/home/agent", $ImageTag, 'bash', '-lc', 'mkdir -p /home/agent/.ssh/host_keys && ssh-keygen -q -t ed25519 -N "" -f /home/agent/.ssh/host_keys/ssh_host_ed25519_key && ssh-keygen -lf /home/agent/.ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    $legacySeedOut = (Invoke-CheckedDocker @('run', '--rm', '-v', "${legacyHomeVol}:/home/agent", '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false', $ImageTag, 'bash', '-lc', 'set -euo pipefail; mkdir -p /home/agent/.config/soveraign/ssh/host_keys /home/agent/.ssh/host_keys; sudo -n ssh-keygen -q -t ed25519 -N "" -f /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key; sudo -n ssh-keygen -q -t rsa -b 2048 -N "" -f /home/agent/.ssh/host_keys/sshd_host_rsa_key; echo "ED_FP=$(sudo -n ssh-keygen -lf /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub)"; echo "RSA_FP=$(sudo -n ssh-keygen -lf /home/agent/.ssh/host_keys/sshd_host_rsa_key.pub)"')) -join "`n"
+    $legacyEdFp = ([regex]::Match($legacySeedOut, '(?m)^ED_FP=(.+)$')).Groups[1].Value.Trim()
+    $legacyRsaFp = ([regex]::Match($legacySeedOut, '(?m)^RSA_FP=(.+)$')).Groups[1].Value.Trim()
     $null = Invoke-CheckedDocker @(
         'run', '-d',
         '--name', $cSshLegacy,
@@ -1322,8 +1324,9 @@ echo "SSH_REPLACEMENT_OK"
         $ImageTag
     )
     Start-Sleep -Seconds 3
-    $preservedFp = ((Invoke-CheckedDocker @('exec', $cSshLegacy, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
-    Assert-Condition ($legacyFp -ceq $preservedFp) 'Existing compatible pilot SSH host keys are preserved automatically'
+    $preservedEdFp = ((Invoke-CheckedDocker @('exec', $cSshLegacy, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub')) -join '').Trim()
+    $preservedRsaFp = ((Invoke-CheckedDocker @('exec', $cSshLegacy, 'ssh-keygen', '-lf', '/home/agent/.config/soveraign/ssh/host_keys/ssh_host_rsa_key.pub')) -join '').Trim()
+    Assert-Condition ($legacyEdFp -ceq $preservedEdFp -and $legacyRsaFp -ceq $preservedRsaFp) 'Existing compatible pilot SSH host keys are preserved per key type without overwriting canonical keys'
 
     # SSH startup failure propagation
     $badSshOut = & docker run --name $cSshBad -e SOVERAIGN_SSH_ENABLED=true -e SOVERAIGN_SSH_PORT=99999 -e SOVERAIGN_CODEBELT_SKILLS_ENABLED=false $ImageTag 2>&1
@@ -1551,15 +1554,22 @@ echo RESTORED_OK
     )) -join "`n"
     Assert-Condition ($rootMntOut -match 'ROOT_PVC_INIT_OK') 'Entrypoint initializes root-owned empty persistent home, workspace, and cache mounts to 1000:1000 without privileged init containers'
 
-    # Symlinked ~/.cache must never cause privileged chown to dereference and modify an arbitrary root-owned directory
+    # Symlinked ~/.cache must never cause privileged chown to dereference arbitrary directories,
+    # and symlinked ~/.ssh must be rejected before chown/chmod dereference the target
     $symlinkCacheScript = @'
 set -euo pipefail
-sudo -n mkdir -p /tmp/root-only-target
-sudo -n chown 0:0 /tmp/root-only-target
+sudo -n mkdir -p /tmp/root-only-target /tmp/ssh-link-target
+sudo -n chown 0:0 /tmp/root-only-target /tmp/ssh-link-target
+sudo -n chmod 0755 /tmp/ssh-link-target
 ln -s /tmp/root-only-target "$HOME/.cache"
 /usr/local/bin/soveraign-entrypoint true
 test "$(stat -c %u:%g /tmp/root-only-target)" = "0:0"
-echo SYMLINK_CACHE_SAFE_OK
+rm -rf "$HOME/.ssh"
+ln -s /tmp/ssh-link-target "$HOME/.ssh"
+SSH_ERR="$(/usr/local/bin/soveraign-entrypoint true 2>&1 || true)"
+printf '%s\n' "$SSH_ERR" | grep -Fq 'must not be a symlink'
+test "$(stat -c '%u:%g:%a' /tmp/ssh-link-target)" = "0:0:755"
+echo SYMLINK_SAFETY_OK
 '@ -replace "`r", ''
     $symlinkCacheOut = (Invoke-CheckedDocker @(
         'run', '--rm',
@@ -1568,7 +1578,7 @@ echo SYMLINK_CACHE_SAFE_OK
         '--entrypoint', '/bin/bash',
         $ImageTag, '-lc', $symlinkCacheScript
     )) -join "`n"
-    Assert-Condition ($symlinkCacheOut -match 'SYMLINK_CACHE_SAFE_OK') 'Entrypoint mount ownership repair refuses to follow symlinked ~/.cache onto arbitrary directories'
+    Assert-Condition ($symlinkCacheOut -match 'SYMLINK_SAFETY_OK') 'Entrypoint refuses to follow symlinked ~/.cache and rejects symlinked ~/.ssh without modifying target permissions'
 
     # 14g. Docker Compose deployment parity (named volumes, configurable SSH host port & loopback bind, Git identity + bot alias, replacement persistence)
     $composePort = Get-Random -Minimum 24000 -Maximum 39000

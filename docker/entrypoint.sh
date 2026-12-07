@@ -66,6 +66,10 @@ ensure_directories() {
         "${HOME}/.agents/skills" \
         "${CONFIG_DIR}"
 
+    if [[ -L "${HOME}/.ssh" ]]; then
+        echo "ERROR: ${HOME}/.ssh must not be a symlink." >&2
+        exit 1
+    fi
     if [[ ! -d "${HOME}/.ssh" ]]; then
         mkdir -p "${HOME}/.ssh"
     fi
@@ -73,7 +77,7 @@ ensure_directories() {
     # `sudo` step or restored from a root-run archive). Reclaim only the directory
     # itself, non-recursively, so the agent can manage authorized_keys and
     # OpenSSH StrictModes accepts it.
-    if [[ -d "${HOME}/.ssh" && ! -L "${HOME}/.ssh" && "$(stat -c '%u:%g' "${HOME}/.ssh" 2>/dev/null || echo '')" != "$(id -u):$(id -g)" ]]; then
+    if [[ -d "${HOME}/.ssh" && "$(stat -c '%u:%g' "${HOME}/.ssh" 2>/dev/null || echo '')" != "$(id -u):$(id -g)" ]]; then
         sudo -n chown "$(id -u):$(id -g)" "${HOME}/.ssh"
     fi
     chmod 0700 "${HOME}/.ssh"
@@ -477,33 +481,31 @@ prepare_ssh_host_keys() {
             sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
             sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
             found_any=true
+            continue
         fi
-    done
 
-    # Preserve existing valid pilot host keys from prior manual setups where compatible
-    # (recognizing both standard ssh_host_<type>_key and pilot sshd_host_<type>_key names).
-    if [[ "${found_any}" == "false" ]]; then
-        local legacy_dir prefix
+        # Preserve any missing compatible pilot host key type from prior manual setups
+        # (recognizing both standard ssh_host_<type>_key and pilot sshd_host_<type>_key names).
+        local legacy_dir prefix imported=false
         for legacy_dir in "${HOME}/.ssh/host_keys" "${HOME}/.ssh"; do
-            for kt in "${key_types[@]}"; do
-                for prefix in ssh_host sshd_host; do
-                    cand="${legacy_dir}/${prefix}_${kt}_key"
-                    if sudo -n test -f "${cand}" && sudo -n test ! -L "${cand}" && sudo -n test -s "${cand}" && sudo -n ssh-keygen -y -f "${cand}" >/dev/null 2>&1; then
-                        sudo -n install -o root -g root -m 0600 "${cand}" "${host_key_dir}/ssh_host_${kt}_key"
-                        derive_public_host_key "${host_key_dir}/ssh_host_${kt}_key"
-                        sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
-                        sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
-                        echo "Preserved existing SSH ${kt} host key from '${cand}' into '${host_key_dir}'."
-                        found_any=true
-                        break
-                    fi
-                done
+            for prefix in ssh_host sshd_host; do
+                cand="${legacy_dir}/${prefix}_${kt}_key"
+                if sudo -n test -f "${cand}" && sudo -n test ! -L "${cand}" && sudo -n test -s "${cand}" && sudo -n ssh-keygen -y -f "${cand}" >/dev/null 2>&1; then
+                    sudo -n install -o root -g root -m 0600 "${cand}" "${host_key_dir}/ssh_host_${kt}_key"
+                    derive_public_host_key "${host_key_dir}/ssh_host_${kt}_key"
+                    sudo -n chown root:root "${host_key_dir}/ssh_host_${kt}_key.pub"
+                    sudo -n chmod 0644 "${host_key_dir}/ssh_host_${kt}_key.pub"
+                    echo "Preserved existing SSH ${kt} host key from '${cand}' into '${host_key_dir}'."
+                    found_any=true
+                    imported=true
+                    break
+                fi
             done
-            if [[ "${found_any}" == "true" ]]; then
+            if [[ "${imported}" == "true" ]]; then
                 break
             fi
         done
-    fi
+    done
 
     if [[ "${found_any}" == "false" ]]; then
         sudo -n ssh-keygen -q -t ed25519 -N '' -f "${host_key_dir}/ssh_host_ed25519_key"
