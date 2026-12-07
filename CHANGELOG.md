@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.1.1] - 2026-12-06
 
-This is a patch release that adds optional native SSH access, default Codebelt Agentic skills provisioning, declarative Kubernetes and Docker Compose deployment assets, and declarative Git identity reconciliation, and it does not remove any existing entity.
+This is a minor release that adds optional native SSH access, default Codebelt Agentic skills provisioning, declarative Kubernetes and Docker Compose deployment assets, and declarative Git identity reconciliation, and it does not remove any existing entity.
 
 ### Added
 
