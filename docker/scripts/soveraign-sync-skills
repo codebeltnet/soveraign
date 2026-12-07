@@ -321,15 +321,19 @@ read_state_managed_skills() {
 }
 
 # Normalize a repository URL for provenance matching (strip trailing slashes and optional .git).
-# Lowercases http(s) URLs; preserves case for local filesystem paths.
+# Lowercases only the HTTP(S) scheme and host so path case is preserved for case-sensitive
+# Git servers and local filesystem paths.
 normalize_repo_url() {
     local url="${1:-}"
     while [[ "${url}" == */ ]]; do
         url="${url%/}"
     done
     url="${url%.git}"
-    if [[ "${url}" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; then
-        printf '%s\n' "${url,,}"
+    if [[ "${url}" =~ ^([Hh][Tt][Tt][Pp][Ss]?)://([^/]+)(/.*)?$ ]]; then
+        local scheme="${BASH_REMATCH[1],,}"
+        local host="${BASH_REMATCH[2],,}"
+        local path="${BASH_REMATCH[3]:-}"
+        printf '%s://%s%s\n' "${scheme}" "${host}" "${path}"
     else
         printf '%s\n' "${url}"
     fi
@@ -348,7 +352,7 @@ read_adoptable_lockfile_skills() {
     local norm_repo github_slug=""
     norm_repo="$(normalize_repo_url "${repo_url}")"
     if [[ "${norm_repo}" =~ ^https?://github\.com/([^/]+/[^/]+)$ ]]; then
-        github_slug="${BASH_REMATCH[1]}"
+        github_slug="${BASH_REMATCH[1],,}"
     fi
 
     jq -r --arg norm_repo "${norm_repo}" --arg gh_slug "${github_slug}" '
@@ -356,17 +360,31 @@ read_adoptable_lockfile_skills() {
             (. // "")
             | sub("/+$"; "")
             | sub("\\.git$"; "")
-            | if test("^https?://"; "i") then ascii_downcase else . end;
+            | if test("^https?://[^/]+"; "i") then
+                (capture("^(?<scheme>https?)://(?<host>[^/]+)(?<path>/.*)?$"; "i")
+                 | "\(.scheme | ascii_downcase)://\(.host | ascii_downcase)\(.path // "")")
+              else
+                .
+              end;
         select((.skills | type) == "object")
         | .skills
         | to_entries[]
         | select(.value | type == "object")
+        | select(.key | test("^[a-z0-9]+(-[a-z0-9]+)*$"))
         | select(
             ((.value.sourceUrl | norm) != "" and (.value.sourceUrl | norm) == $norm_repo)
             or (
                 $gh_slug != ""
-                and ((.value.sourceType // "") == "github")
-                and (((.value.source // "") | sub("/+$"; "") | sub("\\.git$"; "") | ascii_downcase) == $gh_slug)
+                and (
+                    (
+                        ((.value.sourceType // "") == "github")
+                        and (((.value.source // "") | sub("/+$"; "") | sub("\\.git$"; "") | ascii_downcase) == $gh_slug)
+                    )
+                    or (
+                        ((.value.sourceUrl | norm) | test("^https?://github\\.com/[^/]+/[^/]+$"))
+                        and (((.value.sourceUrl | norm) | sub("^https?://github\\.com/"; "") | ascii_downcase) == $gh_slug)
+                    )
+                )
             )
           )
         | .key

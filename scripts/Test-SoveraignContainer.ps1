@@ -1027,13 +1027,16 @@ test -L "$MOCK_HOME/.config/opencode/skills/agent-smith"
 HOME="$MOCK_HOME" soveraign-sync-skills verify >/dev/null
 
 # 11. Pre-existing v0.1.0 skills CLI install (.skill-lock.json + relative runtime symlinks)
-#     is adopted cleanly on first v0.1.1 sync while third-party skills and extra runtime dirs stay untouched
+#     is adopted cleanly on first v0.1.1 sync while third-party skills, traversal keys,
+#     differently-cased HTTP(S) repo paths, and extra runtime dirs stay untouched
 PILOT_HOME="$WORK_TMP/pilot-home"
 mkdir -p "$PILOT_HOME/.agents/skills/agent-smith" \
          "$PILOT_HOME/.agents/skills/sample-skill" \
          "$PILOT_HOME/.agents/skills/find-skills" \
          "$PILOT_HOME/.claude/skills/synced" \
-         "$PILOT_HOME/.gemini/config/skills"
+         "$PILOT_HOME/.gemini/config/skills" \
+         "$PILOT_HOME/.ssh"
+printf 'keep-ssh\n' > "$PILOT_HOME/.ssh/keep-me"
 printf -- '---\nname: agent-smith\ndescription: Legacy v0.1.0 pilot copy\n---\n# Legacy Agent Smith\n' > "$PILOT_HOME/.agents/skills/agent-smith/SKILL.md"
 printf -- '---\nname: sample-skill\ndescription: Legacy v0.1.0 pilot copy\n---\n# Legacy Sample\n' > "$PILOT_HOME/.agents/skills/sample-skill/SKILL.md"
 printf -- '---\nname: find-skills\ndescription: Third-party skill\n---\n# Find Skills\n' > "$PILOT_HOME/.agents/skills/find-skills/SKILL.md"
@@ -1047,14 +1050,22 @@ jq -n --arg repo "$UPSTREAM" '{
     skills: {
         "agent-smith": { source: "local/mock", sourceType: "git", sourceUrl: $repo },
         "sample-skill": { source: "local/mock", sourceType: "git", sourceUrl: $repo },
+        "../../.ssh": { source: "local/mock", sourceType: "git", sourceUrl: $repo },
+        "case-lower": { source: "other", sourceType: "git", sourceUrl: "https://git.example.com/org/repo.git" },
+        "case-exact": { source: "other", sourceType: "git", sourceUrl: "HTTPS://Git.Example.COM/Org/Repo.git/" },
         "find-skills": { source: "vercel-labs/skills", sourceType: "github", sourceUrl: "https://github.com/vercel-labs/skills.git" }
     }
 }' > "$PILOT_HOME/.agents/.skill-lock.json"
+
+# Verify URL normalization preserves HTTP(S) path case while lowercasing scheme/host and rejecting traversal keys
+ADOPTED_CASE="$(HOME="$PILOT_HOME" bash -c 'source /usr/local/bin/soveraign-sync-skills; read_adoptable_lockfile_skills "https://git.example.com/Org/Repo"')"
+test "$ADOPTED_CASE" = "case-exact"
 
 HOME="$PILOT_HOME" SOVERAIGN_SKILLS_REPO="$UPSTREAM" SOVERAIGN_SKILLS_REF=main soveraign-sync-skills sync --initial >/dev/null
 HOME="$PILOT_HOME" soveraign-sync-skills verify >/dev/null
 grep -Fq '# Agent Smith v3' "$PILOT_HOME/.agents/skills/agent-smith/SKILL.md"
 grep -Fq '# Find Skills' "$PILOT_HOME/.agents/skills/find-skills/SKILL.md"
+test "$(cat "$PILOT_HOME/.ssh/keep-me")" = "keep-ssh"
 test "$(cat "$PILOT_HOME/.claude/skills/synced/marker.txt")" = "synced-runtime-file"
 test -L "$PILOT_HOME/.claude/skills/agent-smith"
 test -L "$PILOT_HOME/.gemini/config/skills/agent-smith"
