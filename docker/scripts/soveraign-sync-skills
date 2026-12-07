@@ -1,0 +1,1297 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Deterministic provisioning, reconciliation, verification, and bounded refresh of
+# maintained Codebelt Agentic skills (https://github.com/codebeltnet/agentic) for
+# Soveraign instances.
+#
+# - Installs skills globally into persistent ${HOME}/.agents/skills using the
+#   established `skills` CLI and reconciles native global discovery links for all
+#   installed supported AI runtimes.
+# - Dynamically discovers maintained skills from the upstream catalogue and
+#   excludes deprecated skills (including skill-creator-agnostic).
+# - Verifies complete skill directory trees (including references, scripts,
+#   assets, and dot-prefixed hidden files) by SHA-256 before committing.
+# - Preserves the last known-good installation on network or verification errors,
+#   never modifies unrelated operator/third-party skills, and never contacts
+#   GitHub during ordinary startup or offline reconciliation when valid skills
+#   are already installed.
+
+DEFAULT_SKILLS_REPO="https://github.com/codebeltnet/agentic"
+DEFAULT_SKILLS_REF="main"
+DEFAULT_REFRESH_INTERVAL=86400
+DEFAULT_NETWORK_TIMEOUT=60
+DEFAULT_MAX_RETRIES=2
+
+CONFIG_DIR="${HOME}/.config/soveraign"
+STATE_FILE="${CONFIG_DIR}/skills-state.json"
+LOCK_FILE="${CONFIG_DIR}/skills.lock"
+CANONICAL_SKILLS_DIR="${HOME}/.agents/skills"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  soveraign-sync-skills status
+  soveraign-sync-skills sync [--if-stale] [--initial] [--offline-only] [--non-blocking] [--force]
+  soveraign-sync-skills refresh [--force]
+  soveraign-sync-skills reconcile
+  soveraign-sync-skills verify
+
+Environment variables:
+  SOVERAIGN_CODEBELT_SKILLS_ENABLED           true (default) | false (operator opt-out)
+  SOVERAIGN_SKILLS_REPO                       Upstream repository URL (default: https://github.com/codebeltnet/agentic)
+  SOVERAIGN_SKILLS_REF                        Upstream branch/ref (default: main)
+  SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS   Auto-refresh interval in seconds (default: 86400 = 24h; 0 disables auto-refresh)
+  SOVERAIGN_SKILLS_NETWORK_TIMEOUT_SECONDS    Per-operation network timeout in seconds (default: 60)
+  SOVERAIGN_SKILLS_MAX_RETRIES                Retry count after initial attempt (default: 2)
+EOF
+}
+
+is_truthy() {
+    local val="${1:-}"
+    case "${val,,}" in
+        1|true|yes|on) return 0 ;;
+        *)             return 1 ;;
+    esac
+}
+
+skills_enabled() {
+    is_truthy "${SOVERAIGN_CODEBELT_SKILLS_ENABLED:-true}"
+}
+
+ensure_non_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        echo "ERROR: Do not run soveraign-sync-skills as root or with sudo." >&2
+        echo "Skills must be managed under persistent ${HOME} as the 'agent' user." >&2
+        exit 1
+    fi
+}
+
+ensure_paths() {
+    mkdir -p "${CONFIG_DIR}" "${CANONICAL_SKILLS_DIR}"
+    export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-${HOME}/.local/npm-global}"
+    case ":${PATH}:" in
+        *":${HOME}/.local/bin:"*) ;;
+        *) export PATH="${HOME}/.local/bin:${PATH}" ;;
+    esac
+    case ":${PATH}:" in
+        *":${NPM_CONFIG_PREFIX}/bin:"*) ;;
+        *) export PATH="${NPM_CONFIG_PREFIX}/bin:${PATH}" ;;
+    esac
+}
+
+get_repo_url() {
+    printf '%s\n' "${SOVERAIGN_SKILLS_REPO:-${DEFAULT_SKILLS_REPO}}"
+}
+
+get_repo_ref() {
+    printf '%s\n' "${SOVERAIGN_SKILLS_REF:-${DEFAULT_SKILLS_REF}}"
+}
+
+get_refresh_interval() {
+    local raw="${SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS:-${DEFAULT_REFRESH_INTERVAL}}"
+    if [[ "${raw}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "${raw}"
+    else
+        echo "WARNING: Invalid SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS='${raw}'; using default ${DEFAULT_REFRESH_INTERVAL}." >&2
+        printf '%s\n' "${DEFAULT_REFRESH_INTERVAL}"
+    fi
+}
+
+get_network_timeout() {
+    local raw="${SOVERAIGN_SKILLS_NETWORK_TIMEOUT_SECONDS:-${DEFAULT_NETWORK_TIMEOUT}}"
+    if [[ "${raw}" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "${raw}"
+    else
+        printf '%s\n' "${DEFAULT_NETWORK_TIMEOUT}"
+    fi
+}
+
+get_max_retries() {
+    local raw="${SOVERAIGN_SKILLS_MAX_RETRIES:-${DEFAULT_MAX_RETRIES}}"
+    if [[ "${raw}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "${raw}"
+    else
+        printf '%s\n' "${DEFAULT_MAX_RETRIES}"
+    fi
+}
+
+iso_now() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+epoch_now() {
+    date -u '+%s'
+}
+
+# Detect whether any supported AI runtime is currently executing for this user so
+# automatic refreshes never mutate skill trees underneath active engineering tasks.
+has_active_runtime_process() {
+    local my_uid proc_dir comm cmdline
+    my_uid="$(id -u)"
+    for proc_dir in /proc/[0-9]*; do
+        [[ -d "${proc_dir}" ]] || continue
+        [[ "$(stat -c '%u' "${proc_dir}" 2>/dev/null || echo -1)" == "${my_uid}" ]] || continue
+        comm="$(cat "${proc_dir}/comm" 2>/dev/null || true)"
+        case "${comm}" in
+            codex|claude|agy|opencode|copilot|freebuff)
+                return 0
+                ;;
+        esac
+        if [[ -r "${proc_dir}/cmdline" ]]; then
+            cmdline="$(tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
+            if [[ "${cmdline}" =~ (^|[[:space:]]|/)((codex|claude|agy|opencode|copilot|freebuff))([[:space:]]|$) ]]; then
+                # Ignore our own sync script or runtime installer commands
+                if [[ "${cmdline}" != *"soveraign-sync-skills"* && "${cmdline}" != *"soveraign-install-runtime"* ]]; then
+                    return 0
+                fi
+            fi
+        fi
+    done
+    return 1
+}
+
+# Emit runtime|skills_dir pairs for every currently installed or configured runtime.
+# Canonical ~/.agents/skills is read natively by codex and freebuff; non-universal
+# runtimes receive per-skill symlinks into their verified native global directories.
+detect_runtime_skill_targets() {
+    local claude_home="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}"
+    local codex_home="${CODEX_HOME:-${HOME}/.codex}"
+    local copilot_home="${COPILOT_HOME:-${HOME}/.copilot}"
+    local opencode_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
+
+    if command -v codex >/dev/null 2>&1 || [[ -d "${codex_home}" ]]; then
+        printf 'codex|%s\n' "${CANONICAL_SKILLS_DIR}"
+    fi
+    if command -v claude >/dev/null 2>&1 || [[ -d "${claude_home}" ]]; then
+        printf 'claude|%s\n' "${claude_home}/skills"
+    fi
+    if command -v agy >/dev/null 2>&1 || [[ -d "${HOME}/.gemini" ]]; then
+        printf 'antigravity|%s\n' "${HOME}/.gemini/config/skills"
+        if [[ -d "${HOME}/.gemini/antigravity-cli" ]]; then
+            printf 'antigravity-cli|%s\n' "${HOME}/.gemini/antigravity-cli/skills"
+        fi
+    fi
+    if command -v opencode >/dev/null 2>&1 || [[ -d "${opencode_dir}" ]]; then
+        printf 'opencode|%s\n' "${opencode_dir}/skills"
+    fi
+    if command -v copilot >/dev/null 2>&1 || [[ -d "${copilot_home}" ]]; then
+        printf 'copilot|%s\n' "${copilot_home}/skills"
+    fi
+    if command -v freebuff >/dev/null 2>&1; then
+        printf 'freebuff|%s\n' "${CANONICAL_SKILLS_DIR}"
+    fi
+}
+
+# Inspect SKILL.md YAML frontmatter to determine whether a skill is deprecated.
+is_skill_deprecated() {
+    local skill_name="$1"
+    local skill_md="$2"
+
+    # Explicit safeguard for known deprecated skill.
+    if [[ "${skill_name}" == "skill-creator-agnostic" ]]; then
+        return 0
+    fi
+
+    [[ -f "${skill_md}" ]] || return 1
+
+    awk '
+        BEGIN { in_fm = 0; in_desc = 0; dep = 0 }
+        NR == 1 && /^---[[:space:]]*$/ { in_fm = 1; next }
+        in_fm && /^---[[:space:]]*$/ { exit(dep ? 0 : 1) }
+        in_fm {
+            if ($0 ~ /^[[:space:]]*disable-model-invocation:[[:space:]]*true([[:space:]]|$)/) {
+                dep = 1
+            }
+            if ($0 ~ /^description:[[:space:]]*/) {
+                in_desc = 1
+                if (tolower($0) ~ /(^|[^a-z])deprecated([^a-z]|$)/) {
+                    dep = 1
+                }
+                next
+            }
+            if (in_desc) {
+                if ($0 ~ /^[[:space:]]+/) {
+                    if (tolower($0) ~ /(^|[^a-z])deprecated([^a-z]|$)/) {
+                        dep = 1
+                    }
+                } else {
+                    in_desc = 0
+                }
+            }
+        }
+        END { exit(dep ? 0 : 1) }
+    ' "${skill_md}"
+}
+
+# List all relative file paths (including hidden/dot-prefixed files) inside a skill
+# directory, sorted deterministically. Only VCS metadata (.git) and Python bytecode
+# caches (__pycache__, __pypackages__), which are regenerated when skill scripts run,
+# are excluded; every other subtree (including any bin/ or obj/) is verified.
+list_skill_relative_files() {
+    local root="$1"
+    (
+        cd "${root}"
+        find . \
+            \( -name '.git' -o -name '__pycache__' -o -name '__pypackages__' \) -prune \
+            -o -type f -print \
+            | sed 's|^\./||' \
+            | LC_ALL=C sort
+    )
+}
+
+# Compute JSON object { fileCount, treeSha256, files: { relpath: sha256 } } for a skill tree.
+compute_skill_manifest_json() {
+    local root="$1"
+    local manifest_lines rel hash tree_hash file_count
+
+    manifest_lines="$(
+        cd "${root}"
+        while IFS= read -r rel; do
+            [[ -n "${rel}" ]] || continue
+            hash="$(sha256sum "${rel}" | awk '{print $1}')"
+            printf '%s\t%s\n' "${rel}" "${hash}"
+        done < <(list_skill_relative_files "${root}")
+    )"
+
+    file_count="$(printf '%s\n' "${manifest_lines}" | awk 'NF > 0 { c++ } END { print c + 0 }')"
+    tree_hash="$(printf '%s\n' "${manifest_lines}" | sha256sum | awk '{print $1}')"
+
+    printf '%s\n' "${manifest_lines}" | jq -Rn --arg tree "${tree_hash}" --argjson count "${file_count}" '
+        [inputs | select(length > 0) | split("\t") | {key: .[0], value: .[1]}]
+        | from_entries
+        | {fileCount: $count, treeSha256: $tree, files: .}
+    '
+}
+
+# Run a bounded git operation with retries.
+run_git_bounded() {
+    local timeout_sec max_retries attempt rc sleep_sec
+    timeout_sec="$(get_network_timeout)"
+    max_retries="$(get_max_retries)"
+    attempt=0
+
+    while true; do
+        attempt=$((attempt + 1))
+        rc=0
+        GIT_TERMINAL_PROMPT=0 \
+        GIT_HTTP_LOW_SPEED_LIMIT=1024 \
+        GIT_HTTP_LOW_SPEED_TIME=30 \
+        timeout --kill-after=10 "${timeout_sec}" git "$@" </dev/null || rc=$?
+        if [[ "${rc}" -eq 0 ]]; then
+            return 0
+        fi
+        if [[ "${attempt}" -gt "${max_retries}" ]]; then
+            return "${rc}"
+        fi
+        sleep_sec=$((attempt * 2))
+        sleep "${sleep_sec}"
+    done
+}
+
+resolve_remote_commit() {
+    local repo_url="$1"
+    local repo_ref="$2"
+    local lines sha
+
+    lines="$(run_git_bounded ls-remote "${repo_url}" "refs/heads/${repo_ref}" 2>/dev/null || true)"
+    if [[ -z "${lines}" ]]; then
+        # Request the peeled entry explicitly: ls-remote filters "<ref>^{}" lines out
+        # unless a pattern matches them.
+        lines="$(run_git_bounded ls-remote "${repo_url}" "${repo_ref}" "${repo_ref}^{}" 2>/dev/null || true)"
+    fi
+    # Annotated tags list both the tag object and its peeled commit ("<ref>^{}");
+    # prefer the peeled commit so it matches the HEAD of the shallow clone.
+    sha="$(printf '%s\n' "${lines}" | awk '
+        NF >= 2 && first == "" { first = $1 }
+        NF >= 2 && $2 ~ /\^\{\}$/ && peeled == "" { peeled = $1 }
+        END { print (peeled != "" ? peeled : first) }
+    ')"
+    if [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+        printf '%s\n' "${sha}"
+        return 0
+    fi
+    return 1
+}
+
+read_state_managed_skills() {
+    if [[ -f "${STATE_FILE}" ]] && jq -e '.managedSkills | type == "object"' "${STATE_FILE}" >/dev/null 2>&1; then
+        jq -r '.managedSkills | keys[]' "${STATE_FILE}" | LC_ALL=C sort
+    fi
+}
+
+# Normalize a repository URL for provenance matching (strip trailing slashes and optional .git).
+# Lowercases only the HTTP(S) scheme and host so path case is preserved for case-sensitive
+# Git servers and local filesystem paths.
+normalize_repo_url() {
+    local url="${1:-}"
+    while [[ "${url}" == */ ]]; do
+        url="${url%/}"
+    done
+    url="${url%.git}"
+    if [[ "${url}" =~ ^([Hh][Tt][Tt][Pp][Ss]?)://([^/]+)(/.*)?$ ]]; then
+        local scheme="${BASH_REMATCH[1],,}"
+        local host="${BASH_REMATCH[2],,}"
+        local path="${BASH_REMATCH[3]:-}"
+        printf '%s://%s%s\n' "${scheme}" "${host}" "${path}"
+    else
+        printf '%s\n' "${url}"
+    fi
+}
+
+# Read skill names previously installed from the same upstream repository via the
+# `skills` CLI lockfile (~/.agents/.skill-lock.json). Used only during initial
+# v0.1.1 adoption when skills-state.json has no managed skills yet so pre-existing
+# Codebelt Agentic installations upgrade cleanly while third-party and custom skills
+# remain untouched.
+read_adoptable_lockfile_skills() {
+    local repo_url="$1"
+    local lockfile="${HOME}/.agents/.skill-lock.json"
+    [[ -f "${lockfile}" ]] || return 0
+
+    local norm_repo github_slug=""
+    norm_repo="$(normalize_repo_url "${repo_url}")"
+    if [[ "${norm_repo}" =~ ^https?://github\.com/([^/]+/[^/]+)$ ]]; then
+        github_slug="${BASH_REMATCH[1],,}"
+    fi
+
+    jq -r --arg norm_repo "${norm_repo}" --arg gh_slug "${github_slug}" '
+        def norm:
+            (. // "")
+            | sub("/+$"; "")
+            | sub("\\.git$"; "")
+            | if test("^https?://[^/]+"; "i") then
+                (capture("^(?<scheme>https?)://(?<host>[^/]+)(?<path>/.*)?$"; "i")
+                 | "\(.scheme | ascii_downcase)://\(.host | ascii_downcase)\(.path // "")")
+              else
+                .
+              end;
+        select((.skills | type) == "object")
+        | .skills
+        | to_entries[]
+        | select(.value | type == "object")
+        | select(.key | test("^[a-z0-9]+(-[a-z0-9]+)*$"))
+        | select(
+            ((.value.sourceUrl | norm) != "" and (.value.sourceUrl | norm) == $norm_repo)
+            or (
+                $gh_slug != ""
+                and (
+                    (
+                        ((.value.sourceType // "") == "github")
+                        and (((.value.source // "") | sub("/+$"; "") | sub("\\.git$"; "") | ascii_downcase) == $gh_slug)
+                    )
+                    or (
+                        ((.value.sourceUrl | norm) | test("^https?://github\\.com/[^/]+/[^/]+$"))
+                        and (((.value.sourceUrl | norm) | sub("^https?://github\\.com/"; "") | ascii_downcase) == $gh_slug)
+                    )
+                )
+            )
+          )
+        | .key
+    ' "${lockfile}" 2>/dev/null | LC_ALL=C sort || true
+}
+
+# Succeeds when link_path is a symlink resolving to canonical ~/.agents/skills/<skill_name>
+# (handling both absolute symlinks created by Soveraign and relative symlinks created by
+# the `skills` CLI such as ../../.agents/skills/<skill_name>).
+symlink_targets_canonical_skill() {
+    local link_path="$1"
+    local skill_name="$2"
+    [[ -L "${link_path}" ]] || return 1
+    local expected resolved
+    expected="$(readlink -m "${CANONICAL_SKILLS_DIR}/${skill_name}" 2>/dev/null || true)"
+    resolved="$(readlink -m "${link_path}" 2>/dev/null || true)"
+    [[ -n "${expected}" && "${resolved}" == "${expected}" ]]
+}
+
+write_state_atomic() {
+    # Every step is checked explicitly: callers use `write_state_atomic ... || ...`,
+    # which disables errexit inside this function, so an unchecked failed or partial
+    # write would otherwise still be renamed over the last known-good state file.
+    local json_content="$1"
+    local tmp_file
+    mkdir -p "${CONFIG_DIR}" || return 1
+    tmp_file="$(mktemp "${CONFIG_DIR}/.skills-state.tmp.XXXXXX")" || return 1
+    if ! printf '%s\n' "${json_content}" > "${tmp_file}"; then
+        rm -f -- "${tmp_file}"
+        return 1
+    fi
+    if ! jq -e 'type == "object"' "${tmp_file}" >/dev/null 2>&1; then
+        rm -f -- "${tmp_file}"
+        return 1
+    fi
+    if ! mv -f -- "${tmp_file}" "${STATE_FILE}"; then
+        rm -f -- "${tmp_file}"
+        return 1
+    fi
+}
+
+record_failure_state() {
+    local err_msg="$1"
+    local now_iso now_epoch repo_url repo_ref interval updated
+    now_iso="$(iso_now)"
+    now_epoch="$(epoch_now)"
+    repo_url="$(get_repo_url)"
+    repo_ref="$(get_repo_ref)"
+    interval="$(get_refresh_interval)"
+
+    if [[ -f "${STATE_FILE}" ]] && jq -e 'type == "object"' "${STATE_FILE}" >/dev/null 2>&1; then
+        updated="$(jq \
+            --arg status "failed" \
+            --arg err "${err_msg}" \
+            --arg checked "${now_iso}" \
+            --argjson epoch "${now_epoch}" \
+            --arg repo "${repo_url}" \
+            --arg ref "${repo_ref}" \
+            --argjson interval "${interval}" \
+            '.lastStatus = $status | .lastError = $err | .lastAttemptedAt = $checked | .lastAttemptedEpoch = $epoch | .repository = $repo | .ref = $ref | .intervalSeconds = $interval' \
+            "${STATE_FILE}")"
+    else
+        updated="$(jq -n \
+            --arg repo "${repo_url}" \
+            --arg ref "${repo_ref}" \
+            --arg checked "${now_iso}" \
+            --argjson epoch "${now_epoch}" \
+            --argjson interval "${interval}" \
+            --arg err "${err_msg}" \
+            '{
+                schemaVersion: 1,
+                enabled: true,
+                repository: $repo,
+                ref: $ref,
+                commit: "",
+                intervalSeconds: $interval,
+                lastCheckedAt: "",
+                lastCheckedEpoch: 0,
+                lastAttemptedAt: $checked,
+                lastAttemptedEpoch: $epoch,
+                lastSyncedAt: "",
+                lastStatus: "failed",
+                lastError: $err,
+                excludedSkills: [],
+                reconciledRuntimes: [],
+                managedSkills: {}
+            }')"
+    fi
+    write_state_atomic "${updated}"
+}
+
+reconcile_runtime_links() {
+    local -a managed_skills=()
+    local -a runtime_names=()
+    local -a managed_links=()
+    local -A prev_managed_links=()
+    local has_managed_links_field=false
+    local line rt target_dir skill src_path dst_path link_target prev_link link_name
+
+    mapfile -t managed_skills < <(read_state_managed_skills)
+    if [[ "${#managed_skills[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    if [[ -f "${STATE_FILE}" ]] && jq -e '.managedRuntimeLinks | type == "array"' "${STATE_FILE}" >/dev/null 2>&1; then
+        has_managed_links_field=true
+        while IFS= read -r prev_link; do
+            [[ -n "${prev_link}" ]] || continue
+            prev_managed_links["${prev_link}"]=1
+        done < <(jq -r '.managedRuntimeLinks[]' "${STATE_FILE}")
+    fi
+
+    while IFS= read -r line; do
+        [[ -n "${line}" ]] || continue
+        rt="${line%%|*}"
+        target_dir="${line#*|}"
+        runtime_names+=("${rt}")
+
+        if [[ "${target_dir}" == "${CANONICAL_SKILLS_DIR}" ]]; then
+            continue
+        fi
+
+        mkdir -p "${target_dir}" || return 1
+
+        # Link each managed skill from canonical ~/.agents/skills/<name>.
+        for skill in "${managed_skills[@]}"; do
+            src_path="${CANONICAL_SKILLS_DIR}/${skill}"
+            dst_path="${target_dir}/${skill}"
+            [[ -d "${src_path}" ]] || continue
+
+            if [[ -L "${dst_path}" ]]; then
+                if symlink_targets_canonical_skill "${dst_path}" "${skill}"; then
+                    managed_links+=("${dst_path}")
+                else
+                    link_target="$(readlink "${dst_path}" 2>/dev/null || true)"
+                    echo "WARNING: Preserving existing unmanaged symlink '${dst_path}' -> '${link_target}' in ${rt} skills directory." >&2
+                fi
+            elif [[ -e "${dst_path}" ]]; then
+                echo "WARNING: Preserving existing non-symlink entry '${dst_path}' in ${rt} skills directory." >&2
+            else
+                ln -s "${src_path}" "${dst_path}" || return 1
+                managed_links+=("${dst_path}")
+            fi
+        done
+
+        # Remove stale Soveraign-owned symlinks pointing to pruned canonical skills.
+        for dst_path in "${target_dir}"/*; do
+            [[ -L "${dst_path}" ]] || continue
+            link_name="$(basename "${dst_path}")"
+            if symlink_targets_canonical_skill "${dst_path}" "${link_name}" && [[ ! -d "${CANONICAL_SKILLS_DIR}/${link_name}" ]]; then
+                if [[ "${has_managed_links_field}" == "false" || -n "${prev_managed_links[${dst_path}]+set}" ]]; then
+                    rm -f "${dst_path}" || return 1
+                fi
+            fi
+        done
+    done < <(detect_runtime_skill_targets)
+
+    # Update reconciledRuntimes and managedRuntimeLinks in state file without altering commit or timestamps.
+    if [[ -f "${STATE_FILE}" ]]; then
+        local rt_json="[]" links_json="[]" updated
+        if [[ "${#runtime_names[@]}" -gt 0 ]]; then
+            rt_json="$(printf '%s\n' "${runtime_names[@]}" | jq -Rn '[inputs | select(length > 0)] | unique')" || return 1
+        fi
+        if [[ "${#managed_links[@]}" -gt 0 ]]; then
+            links_json="$(printf '%s\n' "${managed_links[@]}" | jq -Rn '[inputs | select(length > 0)] | unique')" || return 1
+        fi
+        updated="$(jq --argjson rts "${rt_json}" --argjson links "${links_json}" '.reconciledRuntimes = $rts | .managedRuntimeLinks = $links' "${STATE_FILE}")" || return 1
+        write_state_atomic "${updated}" || return 1
+    fi
+}
+
+verify_canonical_skills() {
+    local quiet="${1:-false}"
+    local errors=0
+    local skill expected_count actual_count rel expected_hash actual_hash skill_dir
+
+    if [[ ! -f "${STATE_FILE}" ]]; then
+        [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: State file '${STATE_FILE}' does not exist." >&2
+        return 1
+    fi
+
+    if ! jq -e '.schemaVersion == 1 and (.commit | test("^[0-9a-f]{40}$")) and (.managedSkills | type == "object") and ((.managedSkills | length) > 0)' "${STATE_FILE}" >/dev/null 2>&1; then
+        [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: State file '${STATE_FILE}' is incomplete or invalid." >&2
+        return 1
+    fi
+
+    # Agent Smith must be present in the managed catalogue.
+    if ! jq -e '.managedSkills | has("agent-smith")' "${STATE_FILE}" >/dev/null 2>&1; then
+        [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Required skill 'agent-smith' is not in managedSkills." >&2
+        return 1
+    fi
+
+    # Deprecated skill-creator-agnostic must not be installed in canonical dir.
+    if [[ -e "${CANONICAL_SKILLS_DIR}/skill-creator-agnostic" ]]; then
+        [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Deprecated skill 'skill-creator-agnostic' is present in '${CANONICAL_SKILLS_DIR}'." >&2
+        errors=$((errors + 1))
+    fi
+
+    while IFS= read -r skill; do
+        [[ -n "${skill}" ]] || continue
+        skill_dir="${CANONICAL_SKILLS_DIR}/${skill}"
+        if [[ ! -d "${skill_dir}" || ! -f "${skill_dir}/SKILL.md" ]]; then
+            [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Managed skill '${skill}' is missing from '${skill_dir}'." >&2
+            errors=$((errors + 1))
+            continue
+        fi
+
+        expected_count="$(jq -r --arg s "${skill}" '.managedSkills[$s].fileCount' "${STATE_FILE}")"
+        actual_count="$(list_skill_relative_files "${skill_dir}" | awk 'NF > 0 { c++ } END { print c + 0 }')"
+        if [[ "${actual_count}" != "${expected_count}" ]]; then
+            [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Skill '${skill}' file count mismatch (expected ${expected_count}, found ${actual_count})." >&2
+            errors=$((errors + 1))
+            continue
+        fi
+
+        while IFS=$'\t' read -r rel expected_hash; do
+            [[ -n "${rel}" ]] || continue
+            if [[ ! -f "${skill_dir}/${rel}" ]]; then
+                [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Skill '${skill}' is missing file '${rel}'." >&2
+                errors=$((errors + 1))
+                continue
+            fi
+            actual_hash="$(sha256sum "${skill_dir}/${rel}" | awk '{print $1}')"
+            if [[ "${actual_hash}" != "${expected_hash}" ]]; then
+                [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Skill '${skill}' file '${rel}' hash mismatch." >&2
+                errors=$((errors + 1))
+            fi
+        done < <(jq -r --arg s "${skill}" '.managedSkills[$s].files | to_entries[] | "\(.key)\t\(.value)"' "${STATE_FILE}")
+    done < <(read_state_managed_skills)
+
+    if [[ "${errors}" -gt 0 ]]; then
+        return 1
+    fi
+    return 0
+}
+
+verify_installed_skills() {
+    local quiet="${1:-false}"
+    local errors=0
+    local skill line rt target_dir dst_path resolved_src resolved_dst
+
+    if ! verify_canonical_skills "${quiet}"; then
+        return 1
+    fi
+
+    # Verify every installed runtime resolves every managed skill to the exact same canonical revision.
+    while IFS= read -r line; do
+        [[ -n "${line}" ]] || continue
+        rt="${line%%|*}"
+        target_dir="${line#*|}"
+        if [[ -e "${target_dir}/skill-creator-agnostic" ]]; then
+            [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Deprecated skill 'skill-creator-agnostic' is present in ${rt} directory '${target_dir}'." >&2
+            errors=$((errors + 1))
+        fi
+        while IFS= read -r skill; do
+            [[ -n "${skill}" ]] || continue
+            dst_path="${target_dir}/${skill}"
+            if [[ ! -f "${dst_path}/SKILL.md" ]]; then
+                [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Runtime '${rt}' is missing managed skill '${skill}' at '${dst_path}'." >&2
+                errors=$((errors + 1))
+                continue
+            fi
+            resolved_src="$(readlink -f "${CANONICAL_SKILLS_DIR}/${skill}")"
+            resolved_dst="$(readlink -f "${dst_path}")"
+            if [[ "${resolved_src}" != "${resolved_dst}" ]]; then
+                # Allow non-symlink operator override only if SHA-256 matches; otherwise report drift.
+                local src_tree dst_tree
+                src_tree="$(jq -r --arg s "${skill}" '.managedSkills[$s].treeSha256' "${STATE_FILE}")"
+                dst_tree="$(compute_skill_manifest_json "${dst_path}" | jq -r '.treeSha256')"
+                if [[ "${src_tree}" != "${dst_tree}" ]]; then
+                    [[ "${quiet}" == "true" ]] || echo "VERIFY FAILED: Runtime '${rt}' skill '${skill}' diverges from canonical revision." >&2
+                    errors=$((errors + 1))
+                fi
+            fi
+        done < <(read_state_managed_skills)
+    done < <(detect_runtime_skill_targets)
+
+    if [[ "${errors}" -gt 0 ]]; then
+        return 1
+    fi
+
+    if [[ "${quiet}" != "true" ]]; then
+        local commit count
+        commit="$(jq -r '.commit' "${STATE_FILE}")"
+        count="$(jq -r '.managedSkills | length' "${STATE_FILE}")"
+        echo "Verified ${count} Codebelt-managed skill(s) at revision ${commit} across canonical and installed runtime paths."
+    fi
+    return 0
+}
+
+sync_skills() {
+    local if_stale=false
+    local initial_only=false
+    local offline_only=false
+    local non_blocking=false
+    local force=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --if-stale)     if_stale=true ;;
+            --initial)      initial_only=true ;;
+            --offline-only) offline_only=true ;;
+            --non-blocking) non_blocking=true ;;
+            --force)        force=true ;;
+            *)
+                echo "ERROR: Unknown option '$1'." >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+        shift
+    done
+
+    ensure_non_root
+    ensure_paths
+
+    if ! skills_enabled && [[ "${force}" != "true" ]]; then
+        # Automatic (--if-stale) invocations such as the interactive shell hook stay silent.
+        if [[ "${if_stale}" != "true" ]]; then
+            echo "Codebelt Agentic skills sync is disabled (SOVERAIGN_CODEBELT_SKILLS_ENABLED=${SOVERAIGN_CODEBELT_SKILLS_ENABLED})."
+        fi
+        return 0
+    fi
+
+    # Cheap interval gate for automatic refreshes, evaluated before locking or hashing
+    # so it can run on every interactive shell. Successful checks, failed attempts, and
+    # active-runtime deferrals all advance the gate, so each is retried at most once per interval.
+    if [[ "${if_stale}" == "true" && "${force}" != "true" ]]; then
+        local gate_interval gate_now gate_last
+        gate_interval="$(get_refresh_interval)"
+        if [[ "${gate_interval}" -eq 0 ]]; then
+            return 0
+        fi
+        if [[ -f "${STATE_FILE}" ]]; then
+            gate_now="$(epoch_now)"
+            gate_last="$(jq -r '[.lastCheckedEpoch, .lastAttemptedEpoch, 0] | map(numbers) | max | floor' "${STATE_FILE}" 2>/dev/null || echo 0)"
+            [[ "${gate_last}" =~ ^[0-9]+$ ]] || gate_last=0
+            if (( gate_now - gate_last < gate_interval )); then
+                return 0
+            fi
+        fi
+    fi
+
+    # Acquire exclusive lock to protect against overlapping refreshes.
+    exec 9>"${LOCK_FILE}"
+    if [[ "${non_blocking}" == "true" ]]; then
+        if ! flock -n 9; then
+            if [[ "${offline_only}" == "true" ]]; then
+                return 75
+            fi
+            echo "Another skills sync is already in progress; skipping overlapping refresh."
+            return 0
+        fi
+    else
+        if ! flock -w 30 9; then
+            echo "ERROR: Timed out waiting for skills sync lock '${LOCK_FILE}'." >&2
+            return 1
+        fi
+    fi
+
+    local repo_url repo_ref interval now_epoch now_iso
+    repo_url="$(get_repo_url)"
+    repo_ref="$(get_repo_ref)"
+    interval="$(get_refresh_interval)"
+    now_epoch="$(epoch_now)"
+    now_iso="$(iso_now)"
+
+    # On ordinary container startup (--initial), if the canonical installation is
+    # already valid, reconcile runtime links offline BEFORE verifying runtimes so
+    # newly installed runtimes receive skills offline without contacting GitHub.
+    local canonical_valid=false
+    if verify_canonical_skills true; then
+        canonical_valid=true
+        if [[ "${initial_only}" == "true" ]]; then
+            if ! reconcile_runtime_links; then
+                return 1
+            fi
+        fi
+    fi
+
+    local is_valid=false
+    if [[ "${canonical_valid}" == "true" ]] && verify_installed_skills true; then
+        is_valid=true
+    fi
+
+    if [[ "${initial_only}" == "true" && "${canonical_valid}" == "true" ]]; then
+        if [[ "${is_valid}" != "true" ]]; then
+            echo "WARNING: Canonical Codebelt skills are valid, but runtime verification reported drift; skipping upstream network contact on ordinary startup." >&2
+        fi
+        return 0
+    fi
+
+    if [[ "${offline_only}" == "true" ]]; then
+        return 1
+    fi
+
+    # Respect the active-runtime boundary for --if-stale (the interval gate ran above).
+    if [[ "${if_stale}" == "true" && "${is_valid}" == "true" ]]; then
+        if [[ "${force}" != "true" ]] && has_active_runtime_process; then
+            # Advance lastAttemptedEpoch so the interval gate above also throttles deferrals;
+            # otherwise every new interactive shell would lock, scan processes, and rewrite state.
+            local deferred
+            deferred="$(jq \
+                --arg status "deferred-active-runtime" \
+                --arg checked "${now_iso}" \
+                --argjson epoch "${now_epoch}" \
+                '.lastStatus = $status | .lastAttemptedAt = $checked | .lastAttemptedEpoch = $epoch' \
+                "${STATE_FILE}")"
+            write_state_atomic "${deferred}"
+            echo "Deferring automatic Codebelt skills refresh while an AI runtime process is active."
+            return 0
+        fi
+    fi
+
+    # Fast check against remote HEAD before cloning when local installation is valid.
+    local remote_sha=""
+    local current_sha=""
+    local current_repo=""
+    local current_ref=""
+    if [[ -f "${STATE_FILE}" ]]; then
+        current_sha="$(jq -r '.commit // ""' "${STATE_FILE}" 2>/dev/null || true)"
+        current_repo="$(jq -r '.repository // ""' "${STATE_FILE}" 2>/dev/null || true)"
+        current_ref="$(jq -r '.ref // ""' "${STATE_FILE}" 2>/dev/null || true)"
+    fi
+
+    if remote_sha="$(resolve_remote_commit "${repo_url}" "${repo_ref}")"; then
+        if [[ "${is_valid}" == "true" && "${force}" != "true" && "${remote_sha}" == "${current_sha}" && "${repo_url}" == "${current_repo}" && "${repo_ref}" == "${current_ref}" ]]; then
+            reconcile_runtime_links
+            local untouched
+            untouched="$(jq \
+                --arg checked "${now_iso}" \
+                --argjson epoch "${now_epoch}" \
+                --argjson interval "${interval}" \
+                '.lastCheckedAt = $checked | .lastCheckedEpoch = $epoch | .intervalSeconds = $interval | .lastStatus = "up-to-date" | .lastError = ""' \
+                "${STATE_FILE}")"
+            write_state_atomic "${untouched}"
+            echo "Codebelt skills are already up to date at revision ${current_sha}."
+            return 0
+        fi
+    else
+        local msg="Failed to query upstream skills repository '${repo_url}' (ref '${repo_ref}')."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    # Stage everything in a temporary directory so any failure preserves the last known-good install.
+    _SOVERAIGN_SYNC_TMP="$(mktemp -d "${TMPDIR:-/tmp}/soveraign-skills.XXXXXX")"
+    trap 'rm -rf "${_SOVERAIGN_SYNC_TMP:-}"' EXIT
+    local clone_dir="${_SOVERAIGN_SYNC_TMP}/repo"
+    local staging_home="${_SOVERAIGN_SYNC_TMP}/home"
+    mkdir -p "${staging_home}"
+
+    if ! run_git_bounded clone --depth 1 --branch "${repo_ref}" --single-branch "${repo_url}" "${clone_dir}" >/dev/null 2>&1; then
+        local msg="Failed to clone '${repo_url}' (ref '${repo_ref}')."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    local cloned_sha
+    cloned_sha="$(git -C "${clone_dir}" rev-parse HEAD)"
+
+    if [[ ! -d "${clone_dir}/skills" ]]; then
+        local msg="Upstream repository '${repo_url}' does not contain a 'skills/' directory."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    # Dynamically discover maintained skills and exclude deprecated skills.
+    local -a maintained_skills=()
+    local -a excluded_skills=()
+    local entry skill_name
+    for entry in "${clone_dir}/skills"/*; do
+        [[ -d "${entry}" ]] || continue
+        skill_name="$(basename "${entry}")"
+        [[ "${skill_name}" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || continue
+        [[ -f "${entry}/SKILL.md" ]] || continue
+
+        if is_skill_deprecated "${skill_name}" "${entry}/SKILL.md"; then
+            excluded_skills+=("${skill_name}")
+        else
+            maintained_skills+=("${skill_name}")
+        fi
+    done
+
+    if [[ "${#maintained_skills[@]}" -eq 0 ]]; then
+        local msg="No maintained skills discovered in '${repo_url}' at revision ${cloned_sha}."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    # Enforce the required catalogue invariant before anything is committed, so a
+    # ref without agent-smith never replaces the last known-good installation.
+    local has_agent_smith=false
+    for skill_name in "${maintained_skills[@]}"; do
+        if [[ "${skill_name}" == "agent-smith" ]]; then
+            has_agent_smith=true
+            break
+        fi
+    done
+    if [[ "${has_agent_smith}" != "true" ]]; then
+        local msg="Required maintained skill 'agent-smith' is missing from '${repo_url}' at revision ${cloned_sha}."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    # Reuse the established `skills` CLI to install the discovered maintained skills
+    # into our isolated staging HOME before verifying complete tree integrity.
+    if ! command -v skills >/dev/null 2>&1; then
+        local msg="The 'skills' CLI is not installed on PATH."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    local -a skills_cmd=(skills add "${clone_dir}" -g --agent codex --copy -y)
+    for skill_name in "${maintained_skills[@]}"; do
+        skills_cmd+=(--skill "${skill_name}")
+    done
+
+    local stage_timeout
+    stage_timeout="$(get_network_timeout)"
+    if ! HOME="${staging_home}" DISABLE_TELEMETRY=1 timeout --kill-after=10 "${stage_timeout}" "${skills_cmd[@]}" </dev/null >/dev/null 2>&1; then
+        local msg="The 'skills' CLI failed or timed out while staging skills from revision ${cloned_sha}."
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Existing installation preserved." >&2
+        return 1
+    fi
+
+    # Read previously managed skill names BEFORE checking collisions or building state
+    # so we preserve unmanaged operator/third-party skills and prune ONLY previously
+    # Codebelt-managed skills that were removed or deprecated upstream.
+    local -a previous_managed=()
+    local -A prev_managed_map=()
+    local -a effective_managed_skills=()
+    local -a pruned_skills=()
+    mapfile -t previous_managed < <(read_state_managed_skills)
+    if [[ "${#previous_managed[@]}" -eq 0 ]]; then
+        mapfile -t previous_managed < <(read_adoptable_lockfile_skills "${repo_url}")
+    fi
+    local prev_skill found m_skill dst_check
+    for prev_skill in "${previous_managed[@]}"; do
+        [[ -n "${prev_skill}" ]] || continue
+        prev_managed_map["${prev_skill}"]=1
+    done
+
+    local -a runtime_target_dirs=()
+    local rt_line rt_target_dir rt_dir rt_check colliding_path
+    while IFS= read -r rt_line; do
+        [[ -n "${rt_line}" ]] || continue
+        rt_target_dir="${rt_line#*|}"
+        if [[ "${rt_target_dir}" != "${CANONICAL_SKILLS_DIR}" ]]; then
+            runtime_target_dirs+=("${rt_target_dir}")
+        fi
+    done < <(detect_runtime_skill_targets)
+
+    for skill_name in "${maintained_skills[@]}"; do
+        colliding_path=""
+        if [[ -z "${prev_managed_map[${skill_name}]+set}" ]]; then
+            dst_check="${CANONICAL_SKILLS_DIR}/${skill_name}"
+            if [[ -e "${dst_check}" || -L "${dst_check}" ]]; then
+                colliding_path="${dst_check}"
+            else
+                for rt_dir in "${runtime_target_dirs[@]}"; do
+                    rt_check="${rt_dir}/${skill_name}"
+                    if [[ -L "${rt_check}" ]]; then
+                        if ! symlink_targets_canonical_skill "${rt_check}" "${skill_name}"; then
+                            colliding_path="${rt_check}"
+                            break
+                        fi
+                    elif [[ -e "${rt_check}" ]]; then
+                        colliding_path="${rt_check}"
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ -n "${colliding_path}" ]]; then
+            if [[ "${skill_name}" == "agent-smith" ]]; then
+                local msg="Refusing to overwrite unmanaged existing skill '${colliding_path}'; remove or rename it to install required Codebelt skill 'agent-smith'."
+                record_failure_state "${msg}"
+                echo "ERROR: ${msg} Existing installation preserved." >&2
+                return 1
+            fi
+            echo "WARNING: Preserving unmanaged existing skill '${colliding_path}'; skipping Codebelt-managed installation of '${skill_name}'." >&2
+            continue
+        fi
+        effective_managed_skills+=("${skill_name}")
+    done
+
+    # Verify complete tree integrity (including references, scripts, assets, and
+    # dot-prefixed hidden files) against the authoritative cloned source tree.
+    # Restore any entry dropped by the skills CLI (per codebeltnet/agentic guidance)
+    # and require 100% SHA-256 parity before committing to persistent storage.
+    local managed_json="{}"
+    local src_skill_dir staged_skill_dir rel src_manifest staged_manifest src_tree staged_tree
+    for skill_name in "${effective_managed_skills[@]}"; do
+        src_skill_dir="${clone_dir}/skills/${skill_name}"
+        staged_skill_dir="${staging_home}/.agents/skills/${skill_name}"
+
+        if [[ ! -d "${staged_skill_dir}" ]]; then
+            local msg="Staged installation is missing maintained skill '${skill_name}'."
+            record_failure_state "${msg}"
+            echo "ERROR: ${msg} Existing installation preserved." >&2
+            return 1
+        fi
+
+        # Restore any required file (e.g., dot-prefixed files) omitted during copy.
+        while IFS= read -r rel; do
+            [[ -n "${rel}" ]] || continue
+            if [[ ! -f "${staged_skill_dir}/${rel}" ]]; then
+                mkdir -p "$(dirname "${staged_skill_dir}/${rel}")"
+                cp -p "${src_skill_dir}/${rel}" "${staged_skill_dir}/${rel}"
+            fi
+        done < <(list_skill_relative_files "${src_skill_dir}")
+
+        src_manifest="$(compute_skill_manifest_json "${src_skill_dir}")"
+        staged_manifest="$(compute_skill_manifest_json "${staged_skill_dir}")"
+        src_tree="$(printf '%s\n' "${src_manifest}" | jq -r '.treeSha256')"
+        staged_tree="$(printf '%s\n' "${staged_manifest}" | jq -r '.treeSha256')"
+
+        if [[ "${src_tree}" != "${staged_tree}" ]]; then
+            local msg="Tree integrity verification failed for skill '${skill_name}' at revision ${cloned_sha}."
+            record_failure_state "${msg}"
+            echo "ERROR: ${msg} Existing installation preserved." >&2
+            return 1
+        fi
+
+        managed_json="$(jq -n --argjson acc "${managed_json}" --arg k "${skill_name}" --argjson v "${staged_manifest}" '$acc + {($k): $v}')"
+    done
+
+    for prev_skill in "${previous_managed[@]}"; do
+        [[ -n "${prev_skill}" ]] || continue
+        found=false
+        for m_skill in "${effective_managed_skills[@]}"; do
+            if [[ "${prev_skill}" == "${m_skill}" ]]; then
+                found=true
+                break
+            fi
+        done
+        if [[ "${found}" == "false" ]]; then
+            pruned_skills+=("${prev_skill}")
+        fi
+    done
+
+    local excluded_json="[]"
+    if [[ "${#excluded_skills[@]}" -gt 0 ]]; then
+        excluded_json="$(printf '%s\n' "${excluded_skills[@]}" | jq -Rn '[inputs | select(length > 0)] | unique')"
+    fi
+
+    local prev_links_json="null"
+    if [[ -f "${STATE_FILE}" ]] && jq -e '.managedRuntimeLinks | type == "array"' "${STATE_FILE}" >/dev/null 2>&1; then
+        prev_links_json="$(jq -c '.managedRuntimeLinks' "${STATE_FILE}")"
+    fi
+
+    local state_json
+    state_json="$(jq -n \
+        --arg repo "${repo_url}" \
+        --arg ref "${repo_ref}" \
+        --arg commit "${cloned_sha}" \
+        --argjson interval "${interval}" \
+        --arg checked "${now_iso}" \
+        --argjson epoch "${now_epoch}" \
+        --argjson excluded "${excluded_json}" \
+        --argjson links "${prev_links_json}" \
+        --argjson managed "${managed_json}" \
+        '{
+            schemaVersion: 1,
+            enabled: true,
+            repository: $repo,
+            ref: $ref,
+            commit: $commit,
+            intervalSeconds: $interval,
+            lastCheckedAt: $checked,
+            lastCheckedEpoch: $epoch,
+            lastAttemptedAt: $checked,
+            lastAttemptedEpoch: $epoch,
+            lastSyncedAt: $checked,
+            lastStatus: "ok",
+            lastError: "",
+            excludedSkills: $excluded,
+            reconciledRuntimes: [],
+            managedRuntimeLinks: $links,
+            managedSkills: $managed
+        }')"
+
+    # Commit the complete verified tree as one unit. Phase 1 copies every staged skill
+    # next to the live installation (same filesystem) without touching live skills and
+    # backs up the previous state file. Phase 2 swaps them in by rename, journaling each
+    # step, writes state, reconciles runtime links, and runs final verification. Any
+    # failure rolls every step back (canonical trees, state file, and runtime links) so
+    # the last known-good installation remains intact. Backups are discarded only after
+    # reconciliation and post-commit verification both succeed.
+    local commit_dir="${CANONICAL_SKILLS_DIR}/.soveraign-commit.$$"
+    local new_root="${commit_dir}/new"
+    local backup_root="${commit_dir}/backup"
+    local prev_state_backup="${commit_dir}/prev-skills-state.json"
+    local had_prev_state=false
+    local state_written=false
+    local reconciled=false
+    local commit_failed=false
+    local fail_reason=""
+    rm -rf "${commit_dir}"
+    mkdir -p "${new_root}" "${backup_root}" || { commit_failed=true; fail_reason="Failed to create commit staging directory in '${CANONICAL_SKILLS_DIR}'."; }
+
+    if [[ "${commit_failed}" == "false" && -f "${STATE_FILE}" ]]; then
+        if cp -p "${STATE_FILE}" "${prev_state_backup}"; then
+            had_prev_state=true
+        else
+            commit_failed=true
+            fail_reason="Failed to back up existing skills state file '${STATE_FILE}'."
+        fi
+    fi
+
+    if [[ "${commit_failed}" == "false" ]]; then
+        for skill_name in "${effective_managed_skills[@]}"; do
+            if ! cp -a "${staging_home}/.agents/skills/${skill_name}" "${new_root}/${skill_name}"; then
+                commit_failed=true
+                fail_reason="Failed to stage skill '${skill_name}' into '${new_root}'."
+                break
+            fi
+        done
+    fi
+
+    local -a journal=()
+    local dst_skill_dir
+    if [[ "${commit_failed}" == "false" ]]; then
+        for skill_name in "${effective_managed_skills[@]}"; do
+            dst_skill_dir="${CANONICAL_SKILLS_DIR}/${skill_name}"
+            if [[ -e "${dst_skill_dir}" || -L "${dst_skill_dir}" ]]; then
+                mv "${dst_skill_dir}" "${backup_root}/${skill_name}" || { commit_failed=true; fail_reason="Failed to back up existing skill '${skill_name}'."; break; }
+                journal+=("backup:${skill_name}")
+            fi
+            mv "${new_root}/${skill_name}" "${dst_skill_dir}" || { commit_failed=true; fail_reason="Failed to install verified skill '${skill_name}'."; break; }
+            journal+=("installed:${skill_name}")
+        done
+    fi
+    if [[ "${commit_failed}" == "false" ]]; then
+        for prev_skill in "${pruned_skills[@]}"; do
+            dst_skill_dir="${CANONICAL_SKILLS_DIR}/${prev_skill}"
+            if [[ -e "${dst_skill_dir}" || -L "${dst_skill_dir}" ]]; then
+                mv "${dst_skill_dir}" "${backup_root}/${prev_skill}" || { commit_failed=true; fail_reason="Failed to prune retired skill '${prev_skill}'."; break; }
+                journal+=("backup:${prev_skill}")
+            fi
+        done
+    fi
+    if [[ "${commit_failed}" == "false" ]]; then
+        if write_state_atomic "${state_json}"; then
+            state_written=true
+        else
+            commit_failed=true
+            fail_reason="Failed to write skills state file '${STATE_FILE}'."
+        fi
+    fi
+    if [[ "${commit_failed}" == "false" ]]; then
+        reconciled=true
+        if ! reconcile_runtime_links; then
+            commit_failed=true
+            fail_reason="Failed to reconcile runtime skill discovery links after installing revision ${cloned_sha}."
+        fi
+    fi
+    if [[ "${commit_failed}" == "false" ]]; then
+        if ! verify_installed_skills false >/dev/null; then
+            commit_failed=true
+            fail_reason="Post-commit verification of installed Codebelt skills failed for revision ${cloned_sha}."
+        fi
+    fi
+
+    if [[ "${commit_failed}" == "true" ]]; then
+        local idx step step_skill
+        for (( idx = ${#journal[@]} - 1; idx >= 0; idx-- )); do
+            step="${journal[idx]}"
+            step_skill="${step#*:}"
+            case "${step}" in
+                installed:*) rm -rf "${CANONICAL_SKILLS_DIR:?}/${step_skill}" ;;
+                backup:*)    mv "${backup_root}/${step_skill}" "${CANONICAL_SKILLS_DIR}/${step_skill}" || true ;;
+            esac
+        done
+        if [[ "${reconciled}" == "true" ]]; then
+            # Clean up any runtime symlinks created during the failed transaction for
+            # newly added skills that were just rolled back from canonical storage.
+            local rb_line rb_target_dir rb_skill rb_dst
+            while IFS= read -r rb_line; do
+                [[ -n "${rb_line}" ]] || continue
+                rb_target_dir="${rb_line#*|}"
+                [[ "${rb_target_dir}" != "${CANONICAL_SKILLS_DIR}" && -d "${rb_target_dir}" ]] || continue
+                for rb_skill in "${effective_managed_skills[@]}"; do
+                    [[ -z "${prev_managed_map[${rb_skill}]+set}" ]] || continue
+                    rb_dst="${rb_target_dir}/${rb_skill}"
+                    if [[ -L "${rb_dst}" ]]; then
+                        if symlink_targets_canonical_skill "${rb_dst}" "${rb_skill}" && [[ ! -d "${CANONICAL_SKILLS_DIR}/${rb_skill}" ]]; then
+                            rm -f "${rb_dst}" || true
+                        fi
+                    fi
+                done
+            done < <(detect_runtime_skill_targets)
+        fi
+        if [[ "${state_written}" == "true" ]]; then
+            if [[ "${had_prev_state}" == "true" && -f "${prev_state_backup}" ]]; then
+                mv -f "${prev_state_backup}" "${STATE_FILE}" || true
+            else
+                rm -f "${STATE_FILE}" || true
+            fi
+        fi
+        if [[ "${reconciled}" == "true" && "${had_prev_state}" == "true" && -f "${STATE_FILE}" ]]; then
+            reconcile_runtime_links || true
+        fi
+        rm -rf "${commit_dir}"
+        local msg="${fail_reason:-Failed to commit verified skills from revision ${cloned_sha} into '${CANONICAL_SKILLS_DIR}'.}"
+        record_failure_state "${msg}"
+        echo "ERROR: ${msg} Previous installation restored." >&2
+        return 1
+    fi
+    rm -rf "${commit_dir}"
+
+    echo "Synced ${#effective_managed_skills[@]} Codebelt Agentic skill(s) from ${repo_url} (${repo_ref}@${cloned_sha}); excluded ${#excluded_skills[@]} deprecated skill(s)."
+}
+
+cmd_reconcile() {
+    ensure_non_root
+    ensure_paths
+
+    if ! skills_enabled; then
+        return 0
+    fi
+
+    exec 9>"${LOCK_FILE}"
+    flock -w 30 9
+
+    if [[ ! -f "${STATE_FILE}" ]]; then
+        echo "No installed Codebelt skills state found yet; run 'soveraign-sync-skills sync' to provision."
+        return 0
+    fi
+
+    reconcile_runtime_links
+    local count
+    count="$(jq -r '.managedSkills | length' "${STATE_FILE}")"
+    echo "Reconciled ${count} Codebelt Agentic skill(s) across installed runtimes."
+}
+
+cmd_status() {
+    ensure_paths
+    local enabled_str="true"
+    skills_enabled || enabled_str="false"
+    echo "Enabled:          ${enabled_str}"
+    echo "Repository:       $(get_repo_url) (ref: $(get_repo_ref))"
+    echo "Refresh interval: $(get_refresh_interval)s"
+    echo "Canonical dir:    ${CANONICAL_SKILLS_DIR}"
+    echo "State file:       ${STATE_FILE}"
+
+    if [[ ! -f "${STATE_FILE}" ]]; then
+        echo "Status:           not installed"
+        return 0
+    fi
+
+    jq -r '
+        "Commit:           \(.commit // "none")",
+        "Last status:      \(.lastStatus // "unknown")",
+        "Last synced:      \(.lastSyncedAt // "never")",
+        "Last checked:     \(.lastCheckedAt // "never")",
+        "Managed skills:   \(.managedSkills | length)",
+        "Excluded skills:  \((.excludedSkills // []) | join(", "))",
+        "Runtimes synced:  \((.reconciledRuntimes // []) | join(", "))",
+        (if (.lastError // "") != "" then "Last error:       \(.lastError)" else empty end)
+    ' "${STATE_FILE}"
+}
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    local cmd="$1"
+    shift
+    case "${cmd}" in
+        -h|--help|help)
+            usage
+            ;;
+        status)
+            cmd_status
+            ;;
+        sync)
+            sync_skills "$@"
+            ;;
+        refresh|update)
+            sync_skills "$@"
+            ;;
+        reconcile)
+            cmd_reconcile
+            ;;
+        verify)
+            ensure_paths
+            verify_installed_skills false
+            ;;
+        *)
+            echo "ERROR: Unknown command '${cmd}'." >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

@@ -28,6 +28,8 @@ $script:ReleaseArchiveName = 'soveraign.oci.tar'
 # Codebelt convention (docfx, csrun): 1 GiB pieces, well below GitHub's 2 GiB per-asset limit.
 $script:ReleaseArchivePartPrefix = 'soveraign.oci.part'
 $script:ReleaseArchivePartPattern = '^soveraign\.oci\.part\d{3}$'
+$script:KubernetesReleaseAssetNames = [string[]]@('configmap.yml', 'local-storage.yml', 'render-manifests.ps1', 'render-manifests.sh', 'soveraign.yml', 'ssh-service-tailscale.yml', 'ssh-service.yml')
+$script:ComposeReleaseAssetNames = [string[]]@('agent.env.example', 'compose.ssh.yml', 'compose.yml')
 $script:DefaultReleaseArchivePartSize = 1GB
 $script:GitHubAssetSizeLimit = 2GB
 $script:BuildProvenancePredicateType = 'https://slsa.dev/provenance/v1'
@@ -1808,12 +1810,119 @@ function Invoke-SoveraignAssemble {
     $releaseRecord
 }
 
+function Export-SoveraignKubernetesAssets {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Version,
+        [Parameter(Mandatory)][string] $Destination,
+        [string] $SourceDir = (Join-Path $script:RepoRoot 'kubernetes')
+    )
+
+    $null = ConvertTo-SoveraignSemVer -Version $Version
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $exported = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($name in $script:KubernetesReleaseAssetNames) {
+        $srcPath = Join-Path $SourceDir $name
+        if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
+            throw "Required Kubernetes release asset '$name' is missing from '$SourceDir'."
+        }
+
+        $content = (Get-Content -LiteralPath $srcPath -Raw) -replace "`r`n", "`n" -replace "`r", "`n"
+        if ($name -ceq 'soveraign.yml') {
+            $content = $content.Replace('{{SOVERAIGN_IMAGE_VERSION}}', $Version)
+            if ($content -cnotmatch "(?m)^\s*image:\s*$([regex]::Escape($script:CanonicalImageRepository)):$([regex]::Escape($Version))\s*$") {
+                throw "Kubernetes release asset 'soveraign.yml' does not reference expected release image '$($script:CanonicalImageRepository):$Version'."
+            }
+        }
+        elseif ($name -ceq 'render-manifests.ps1') {
+            $content = [regex]::Replace($content, '(?m)^(\s*\[string\]\s*\$ImageVersion\s*=\s*'')[^'']+('',?\s*)$', "`${1}$Version`${2}")
+        }
+        elseif ($name -ceq 'render-manifests.sh') {
+            $content = [regex]::Replace($content, '(?m)^(IMAGE_VERSION=")[^"]+(")$', "`${1}$Version`${2}")
+        }
+
+        $dstPath = [System.IO.Path]::GetFullPath((Join-Path $Destination $name))
+        [System.IO.File]::WriteAllText($dstPath, $content, $utf8NoBom)
+        $exported.Add([ordered]@{
+                name   = $name
+                sha256 = Get-SoveraignFileSha256 -Path $dstPath
+                bytes  = [long](Get-Item -LiteralPath $dstPath).Length
+            })
+    }
+
+    , $exported.ToArray()
+}
+
+function Export-SoveraignComposeAssets {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Version,
+        [Parameter(Mandatory)][string] $Destination,
+        [string] $ComposePath = (Join-Path $script:RepoRoot 'docker/compose.yaml'),
+        [string] $ExamplesDir = (Join-Path $script:RepoRoot 'examples')
+    )
+
+    $null = ConvertTo-SoveraignSemVer -Version $Version
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $exported = [System.Collections.Generic.List[object]]::new()
+    $sources = [ordered]@{
+        'agent.env.example' = (Join-Path $ExamplesDir 'agent.env.example')
+        'compose.ssh.yml'   = (Join-Path $ExamplesDir 'compose.ssh.yml')
+        'compose.yml'       = $ComposePath
+    }
+
+    foreach ($name in $script:ComposeReleaseAssetNames) {
+        $srcPath = $sources[$name]
+        if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
+            throw "Required Compose release asset '$name' is missing from '$srcPath'."
+        }
+
+        $content = (Get-Content -LiteralPath $srcPath -Raw) -replace "`r`n", "`n" -replace "`r", "`n"
+        if ($name -ceq 'compose.yml') {
+            $content = [regex]::Replace(
+                $content,
+                "(?m)^(\s*image:\s*\$\{SOVERAIGN_IMAGE:-$([regex]::Escape($script:CanonicalImageRepository)):)[^}]+(\}\s*)$",
+                "`${1}$Version`${2}"
+            )
+            if ($content -cnotmatch "(?m)^\s*image:\s*\$\{SOVERAIGN_IMAGE:-$([regex]::Escape($script:CanonicalImageRepository)):$([regex]::Escape($Version))\}\s*$") {
+                throw "Compose release asset 'compose.yml' does not reference expected release image '$($script:CanonicalImageRepository):$Version'."
+            }
+        }
+        elseif ($name -ceq 'agent.env.example') {
+            $content = [regex]::Replace(
+                $content,
+                "(?m)^(SOVERAIGN_IMAGE=$([regex]::Escape($script:CanonicalImageRepository)):)[^\s]+$",
+                "`${1}$Version"
+            )
+            if ($content -cnotmatch "(?m)^SOVERAIGN_IMAGE=$([regex]::Escape($script:CanonicalImageRepository)):$([regex]::Escape($Version))$") {
+                throw "Compose release asset 'agent.env.example' does not reference expected release image '$($script:CanonicalImageRepository):$Version'."
+            }
+        }
+
+        $dstPath = [System.IO.Path]::GetFullPath((Join-Path $Destination $name))
+        [System.IO.File]::WriteAllText($dstPath, $content, $utf8NoBom)
+        $exported.Add([ordered]@{
+                name   = $name
+                sha256 = Get-SoveraignFileSha256 -Path $dstPath
+                bytes  = [long](Get-Item -LiteralPath $dstPath).Length
+            })
+    }
+
+    , $exported.ToArray()
+}
+
 function Invoke-SoveraignSplit {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string] $OutDir,
         [Parameter(Mandatory)][string] $AssetsDir,
-        [long] $PartSizeBytes = $script:DefaultReleaseArchivePartSize
+        [long] $PartSizeBytes = $script:DefaultReleaseArchivePartSize,
+        [string] $KubernetesSourceDir = (Join-Path $script:RepoRoot 'kubernetes'),
+        [string] $ComposeSourcePath = (Join-Path $script:RepoRoot 'docker/compose.yaml'),
+        [string] $ExamplesSourceDir = (Join-Path $script:RepoRoot 'examples')
     )
 
     $record = Read-SoveraignJsonFile -Path (Join-Path $OutDir $script:ReleaseRecordName) -Purpose 'Assembled release record'
@@ -1826,11 +1935,14 @@ function Invoke-SoveraignSplit {
     }
 
     $record['pieces'] = Split-SoveraignReleaseArchive -ArchivePath $archivePath -Destination $AssetsDir -PartSize $PartSizeBytes
+    $record['kubernetesAssets'] = Export-SoveraignKubernetesAssets -Version ([string]$record['version']) -Destination $AssetsDir -SourceDir $KubernetesSourceDir
+    $record['composeAssets'] = Export-SoveraignComposeAssets -Version ([string]$record['version']) -Destination $AssetsDir -ComposePath $ComposeSourcePath -ExamplesDir $ExamplesSourceDir
     foreach ($name in @("$($script:ReleaseArchiveName).sha256") + @($record['platforms'] | ForEach-Object { [string]$_['sbom']['name'] })) {
         Copy-Item -LiteralPath (Join-Path $OutDir $name) -Destination (Join-Path $AssetsDir $name)
     }
     Write-SoveraignJsonFile -InputObject $record -Path (Join-Path $AssetsDir $script:ReleaseRecordName)
-    Write-Host "Prepared $(@($record['pieces']).Count) OCI archive piece(s) below GitHub's per-asset limit in '$AssetsDir'."
+    $informationAction = if ($PSBoundParameters.ContainsKey('InformationAction')) { $InformationPreference } else { 'Continue' }
+    Write-Information -MessageData "Prepared $(@($record['pieces']).Count) OCI archive piece(s), $(@($record['kubernetesAssets']).Count) Kubernetes release asset(s), and $(@($record['composeAssets']).Count) Compose release asset(s) in '$AssetsDir'." -InformationAction $informationAction
     $record
 }
 
@@ -1859,8 +1971,51 @@ function Get-SoveraignReleaseAssetNames {
     $names = [string[]]@($script:ReleaseRecordName, "$($script:ReleaseArchiveName).sha256", 'soveraign.amd64.spdx.json', 'soveraign.arm64.spdx.json')
     if ($null -ne $Record) {
         $names += [string[]]@($Record['pieces'] | ForEach-Object { [string]$_['name'] })
+        if ($Record.Contains('kubernetesAssets')) {
+            $names += [string[]]@($Record['kubernetesAssets'] | ForEach-Object { [string]$_['name'] })
+        }
+        if ($Record.Contains('composeAssets')) {
+            $names += [string[]]@($Record['composeAssets'] | ForEach-Object { [string]$_['name'] })
+        }
     }
     $names
+}
+
+function Test-SoveraignNamedAssetList {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Record,
+        [Parameter(Mandatory)][string] $FieldName,
+        [Parameter(Mandatory)][string[]] $ExpectedNames
+    )
+
+    if (-not $Record.Contains($FieldName)) { return $true }
+    $items = @($Record[$FieldName])
+    if ($items.Count -ne $ExpectedNames.Count) { return $false }
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in $items) {
+        if ($item -isnot [System.Collections.IDictionary] -or [string]$item['sha256'] -cnotmatch '^[0-9a-f]{64}$' -or [long]$item['bytes'] -le 0) {
+            return $false
+        }
+        $names.Add([string]$item['name'])
+    }
+    $sorted = [string[]]$names.ToArray()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    return ($sorted -join ',') -ceq ($ExpectedNames -join ',')
+}
+
+function Test-SoveraignKubernetesAssets {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Collections.IDictionary] $Record)
+
+    Test-SoveraignNamedAssetList -Record $Record -FieldName 'kubernetesAssets' -ExpectedNames $script:KubernetesReleaseAssetNames
+}
+
+function Test-SoveraignComposeAssets {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Collections.IDictionary] $Record)
+
+    Test-SoveraignNamedAssetList -Record $Record -FieldName 'composeAssets' -ExpectedNames $script:ComposeReleaseAssetNames
 }
 
 function Test-SoveraignReleasePieces {
@@ -1917,6 +2072,18 @@ function Invoke-SoveraignDraftRelease {
         $piecePath = Join-Path $AssetsDir $piece['name']
         if ((Get-SoveraignFileSha256 -Path $piecePath) -cne $piece['sha256'] -or (Get-Item -LiteralPath $piecePath).Length -ne [long]$piece['bytes']) {
             throw "OCI archive piece '$($piece['name'])' does not match the release record."
+        }
+    }
+    foreach ($assetGroup in @(
+            @{ Field = 'kubernetesAssets'; Label = 'Kubernetes release asset' },
+            @{ Field = 'composeAssets'; Label = 'Compose release asset' })) {
+        if ($record.Contains($assetGroup.Field)) {
+            foreach ($depAsset in @($record[$assetGroup.Field])) {
+                $depPath = Join-Path $AssetsDir $depAsset['name']
+                if ((Get-SoveraignFileSha256 -Path $depPath) -cne $depAsset['sha256'] -or (Get-Item -LiteralPath $depPath).Length -ne [long]$depAsset['bytes']) {
+                    throw "$($assetGroup.Label) '$($depAsset['name'])' does not match the release record."
+                }
+            }
         }
     }
     $paths = [string[]]@($files | ForEach-Object FullName)
@@ -2010,6 +2177,8 @@ function Assert-SoveraignReleaseRecord {
         platforms        = ((@($Record['platforms'] | ForEach-Object { $_['platform'] }) -join ',') -ceq 'linux/amd64,linux/arm64')
         releaseRun       = ($Record['releaseRun'] -is [System.Collections.IDictionary] -and [string]$Record['releaseRun']['id'] -cmatch '^[1-9]\d*$' -and $Record['releaseRun']['workflow'] -ceq $script:ReleaseWorkflowPath)
         pieces           = (Test-SoveraignReleasePieces -Record $Record)
+        kubernetesAssets = (Test-SoveraignKubernetesAssets -Record $Record)
+        composeAssets    = (Test-SoveraignComposeAssets -Record $Record)
     }
     foreach ($platform in @($Record['platforms'])) {
         foreach ($key in 'manifestDigest', 'configDigest', 'attestationDigest', 'sbomDigest', 'provenanceDigest') {
@@ -2044,6 +2213,12 @@ function Get-SoveraignReleaseAssetInventory {
 
     $pieces = @{}
     foreach ($piece in @($Record['pieces'])) { $pieces[[string]$piece['name']] = $piece }
+    $depAssets = @{}
+    foreach ($field in 'kubernetesAssets', 'composeAssets') {
+        if ($Record.Contains($field)) {
+            foreach ($entry in @($Record[$field])) { $depAssets[[string]$entry['name']] = $entry }
+        }
+    }
     $inventory = [ordered]@{}
     foreach ($name in $expected) {
         $asset = $attached[$name]
@@ -2052,6 +2227,9 @@ function Get-SoveraignReleaseAssetInventory {
         }
         if ($pieces.ContainsKey($name) -and ($asset['digest'] -cne "sha256:$($pieces[$name]['sha256'])" -or [long]$asset['size'] -ne [long]$pieces[$name]['bytes'])) {
             throw "Published release asset '$name' does not match the OCI archive piece recorded in the release record."
+        }
+        if ($depAssets.ContainsKey($name) -and ($asset['digest'] -cne "sha256:$($depAssets[$name]['sha256'])" -or [long]$asset['size'] -ne [long]$depAssets[$name]['bytes'])) {
+            throw "Published release asset '$name' does not match the deployment asset recorded in the release record."
         }
         $inventory[$name] = [ordered]@{ id = $asset['id']; digest = [string]$asset['digest']; size = [long]$asset['size'] }
     }
@@ -2526,6 +2704,8 @@ Export-ModuleMember -Function @(
     'New-SoveraignReleaseArchive'
     'Expand-SoveraignOciArchive'
     'Export-SoveraignSbom'
+    'Export-SoveraignKubernetesAssets'
+    'Export-SoveraignComposeAssets'
     'Split-SoveraignReleaseArchive'
     'Test-SoveraignBuildProvenance'
     'Get-SoveraignReleaseAssetNames'

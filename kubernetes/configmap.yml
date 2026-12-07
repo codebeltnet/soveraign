@@ -1,0 +1,45 @@
+# Soveraign non-sensitive instance runtime configuration.
+#
+# Render with ./render-manifests.ps1 (PowerShell 7) or ./render-manifests.sh (Bash)
+# before applying, inspect the rendered output, and keep instance-specific values
+# outside version control.
+#
+# Declarative Git identity & Codebelt Agentic git-visual-commits compatibility:
+# - Set BOTH SOVERAIGN_GIT_USER_NAME and SOVERAIGN_GIT_USER_EMAIL to the dedicated
+#   digital colleague's identity (never the human operator's identity).
+# - On every startup, Soveraign idempotently reconciles global Git user.name,
+#   user.email, and alias.bot ('git bot commit') directly in ~/.gitconfig while
+#   preserving unrelated Git settings and aliases, and fails fast if conflicting
+#   identity configuration is detected.
+# - Keep GitHub account authentication (`gh auth login`) separate from Git commit
+#   attribution.
+#
+# Optional SSH listener binding:
+# - SOVERAIGN_SSH_LISTEN_ADDRESS defaults to "127.0.0.1" (loopback-only for
+#   `kubectl port-forward`). Set explicitly to "0.0.0.0" only when exposing SSH
+#   through a private Kubernetes Service (ssh-service.yml or ssh-service-tailscale.yml).
+#
+# SECURITY: Never put API keys, OAuth tokens, passwords, or private SSH keys in a
+# ConfigMap. SOVERAIGN_SSH_AUTHORIZED_KEYS accepts public keys only.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{SOVERAIGN_CONFIGMAP_NAME}}
+  namespace: {{SOVERAIGN_NAMESPACE}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: config
+data:
+  SOVERAIGN_INSTANCE_NAME: {{SOVERAIGN_INSTANCE_NAME_QUOTED}}
+  SOVERAIGN_AGENT_NAME: {{SOVERAIGN_AGENT_NAME_QUOTED}}
+  SOVERAIGN_AGENT_DISPLAY_NAME: {{SOVERAIGN_AGENT_DISPLAY_NAME_QUOTED}}
+  SOVERAIGN_GIT_USER_NAME: {{SOVERAIGN_GIT_USER_NAME_QUOTED}}
+  SOVERAIGN_GIT_USER_EMAIL: {{SOVERAIGN_GIT_USER_EMAIL_QUOTED}}
+  TZ: {{SOVERAIGN_TZ_QUOTED}}
+  SOVERAIGN_SSH_ENABLED: {{SOVERAIGN_SSH_ENABLED_QUOTED}}
+  SOVERAIGN_SSH_PORT: {{SOVERAIGN_SSH_PORT_QUOTED}}
+  SOVERAIGN_SSH_LISTEN_ADDRESS: {{SOVERAIGN_SSH_LISTEN_ADDRESS_QUOTED}}
+  SOVERAIGN_SSH_AUTHORIZED_KEYS: {{SOVERAIGN_SSH_AUTHORIZED_KEYS_QUOTED}}
+  SOVERAIGN_CODEBELT_SKILLS_ENABLED: {{SOVERAIGN_CODEBELT_SKILLS_ENABLED_QUOTED}}
+  SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS: {{SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS_QUOTED}}

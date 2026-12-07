@@ -1,0 +1,44 @@
+# Optional Tailscale Kubernetes Operator integration example for durable private
+# TCP SSH connectivity over an operator-controlled Tailnet.
+#
+# Render with:
+#   ./render-manifests.ps1 -EnableSsh -IncludeTailscaleSshService -SshListenAddress 0.0.0.0 ...
+#   ./render-manifests.sh --enable-ssh --include-tailscale-ssh-service --ssh-listen-address 0.0.0.0 ...
+#
+# Prerequisites:
+# - The official Tailscale Kubernetes Operator must be installed and managed by the
+#   operator in the cluster. Tailscale is NEVER bundled inside the Soveraign image.
+# - SOVERAIGN_SSH_ENABLED="true" and a network-accessible SOVERAIGN_SSH_LISTEN_ADDRESS
+#   (for example "0.0.0.0") must be configured in configmap.yml.
+#
+# SECURITY BOUNDARIES:
+# - Uses Tailscale's officially supported Layer-3 TCP LoadBalancer service exposure
+#   (spec.type: LoadBalancer with spec.loadBalancerClass: tailscale).
+# - NEVER use Tailscale Funnel: Funnel exposes services publicly to the Internet and
+#   violates Soveraign's private SSH security model.
+# - Restrict Tailnet access to TCP port {{SOVERAIGN_SSH_SERVICE_PORT}} using explicit
+#   Tailscale ACL/grant policies scoped to authorized operator devices and tags.
+# - Native OpenSSH public-key-only authentication and persistent instance host keys
+#   remain enforced end-to-end inside the Soveraign Pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{SOVERAIGN_SSH_SERVICE_NAME}}
+  namespace: {{SOVERAIGN_NAMESPACE}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: ssh
+  annotations:
+    tailscale.com/hostname: {{SOVERAIGN_TAILSCALE_HOSTNAME_QUOTED}}
+{{SOVERAIGN_TAILSCALE_TAGS_ANNOTATION}}spec:
+  type: LoadBalancer
+  loadBalancerClass: tailscale
+  selector:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+  ports:
+    - name: ssh
+      protocol: TCP
+      port: {{SOVERAIGN_SSH_SERVICE_PORT}}
+      targetPort: {{SOVERAIGN_SSH_PORT}}

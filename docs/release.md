@@ -57,8 +57,8 @@ Docker Hub may list `sha256-<digest>` entries created by registry-stored attesta
 
 The verified multi-architecture OCI archive is a release asset, not a retained workflow artifact. This follows the Codebelt pattern of `codebeltnet/docfx` and `codebeltnet/csrun`:
 
-- `Split` cuts `soveraign.oci.tar` into consecutive pieces of at most 1 GiB (GitHub's per-asset limit is 2 GiB) and records each piece's name, SHA-256, and size in `soveraign-release.json`. The pieces are byte ranges of the verified archive; nothing is recompressed or rebuilt.
-- `DraftRelease` refuses to attach pieces that differ from the record. After uploading, it compares every attachment's size and GitHub-computed SHA-256 digest with the verified local file. The temporary Actions artifacts of the run (native archives and the release asset bundle) are deleted only after that verification succeeds. If deletion fails, they simply expire after one day.
+- `Split` cuts `soveraign.oci.tar` into consecutive pieces of at most 1 GiB (GitHub's per-asset limit is 2 GiB), exports version-aligned Kubernetes deployment assets (`configmap.yml`, `local-storage.yml`, `soveraign.yml` stamped to the exact release image version, `ssh-service.yml`, `ssh-service-tailscale.yml`, `render-manifests.ps1`, and `render-manifests.sh`) and standalone Docker Compose deployment assets (`compose.yml`, `compose.ssh.yml`, and `agent.env.example`, stamped to the exact release image version), and records every piece and deployment asset's name, SHA-256, and size in `soveraign-release.json`. The archive pieces are byte ranges of the verified archive; nothing is recompressed or rebuilt.
+- `DraftRelease` refuses to attach pieces or deployment assets that differ from the record. After uploading, it compares every attachment's size and GitHub-computed SHA-256 digest with the verified local file. The temporary Actions artifacts of the run (native archives and the release asset bundle) are deleted only after that verification succeeds. If deletion fails, they simply expire after one day.
 - `Restore` downloads each asset of the published release, requires GitHub's asset digest and size to match, checks every piece against the record, and concatenates the pieces. It then requires the reconstructed archive's SHA-256 to match the record, runs the full offline OCI verification, re-derives each SPDX asset from the verified index, and verifies the signed build provenance. Both the `verify` and the `publish` jobs restore independently, so publication never depends on Actions artifact retention.
 
 ### Evidence selection
@@ -69,7 +69,7 @@ The verified multi-architecture OCI archive is a release asset, not a retained w
 - the tag's commit is on `main`;
 - the release record's digest matches the release asset digest and its contents match the resolved identity and the authoritative tag plan;
 - the recorded run is a successful `push` of the same tag at the same commit via `.github/workflows/release.yml`;
-- the release carries exactly the assets the record lists, each with a GitHub SHA-256 digest, and each piece's digest and size match the record;
+- the release carries exactly the assets the record lists (OCI archive pieces, checksum, release record, SPDX SBOMs, and version-aligned Kubernetes and Docker Compose deployment assets when recorded), each with a GitHub SHA-256 digest, and each piece and deployment asset's digest and size match the record;
 - the reconstructed archive's checksum, the full OCI verification, and the re-derived SBOMs match the record;
 - GitHub-signed build provenance for the index and both platform manifests verifies with signer `codebeltnet/soveraign/.github/workflows/release.yml`, source ref `refs/tags/<tag>`, and the source commit; is not from a self-hosted runner; names `docker.io/codebeltnet/soveraign`; and was signed by the recorded release run (`runInvocationURI`).
 

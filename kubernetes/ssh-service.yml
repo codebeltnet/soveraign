@@ -1,0 +1,38 @@
+# Optional generic Kubernetes Service for durable private SSH connectivity to a
+# single Soveraign instance (private LAN LoadBalancer, ClusterIP behind operator
+# VPN/bastion, or private NodePort).
+#
+# Render with ./render-manifests.ps1 -EnableSsh -IncludeSshService -SshListenAddress 0.0.0.0
+# or ./render-manifests.sh --enable-ssh --include-ssh-service --ssh-listen-address 0.0.0.0.
+#
+# SECURITY BOUNDARIES:
+# - NEVER expose SSH publicly to the Internet. Use only with a private LoadBalancer
+#   address pool (for example MetalLB, kube-vip, Cilium L2/BGP, or an internal cloud LB),
+#   ClusterIP routed over an operator-controlled VPN (such as WireGuard), or a strictly
+#   firewalled private LAN/VLAN.
+# - Enforce firewall rules, NetworkPolicies, and/or VPN ACLs restricting TCP access to
+#   authorized operator workstations only.
+# - Soveraign retains native OpenSSH public-key-only authentication and persistent
+#   instance host keys in /home/agent/.config/soveraign/ssh/host_keys.
+# - Requires SOVERAIGN_SSH_ENABLED="true" and a network-accessible listener address
+#   (for example SOVERAIGN_SSH_LISTEN_ADDRESS="0.0.0.0") in configmap.yml so Service
+#   traffic reaching the Pod IP is accepted by sshd.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{SOVERAIGN_SSH_SERVICE_NAME}}
+  namespace: {{SOVERAIGN_NAMESPACE}}
+  labels:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+    app.kubernetes.io/component: ssh
+spec:
+  type: {{SOVERAIGN_SSH_SERVICE_TYPE}}
+{{SOVERAIGN_SSH_LOAD_BALANCER_CLASS}}  selector:
+    app.kubernetes.io/name: soveraign
+    app.kubernetes.io/instance: {{SOVERAIGN_INSTANCE_NAME}}
+  ports:
+    - name: ssh
+      protocol: TCP
+      port: {{SOVERAIGN_SSH_SERVICE_PORT}}
+      targetPort: {{SOVERAIGN_SSH_PORT}}

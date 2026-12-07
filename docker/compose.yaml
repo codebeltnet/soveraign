@@ -1,10 +1,19 @@
+# Soveraign single-instance Docker Compose definition (Linux AMD64 / ARM64, including
+# Linux containers running via Docker Desktop on Windows).
+#
+# - Uses Docker named volumes by default for Linux-native POSIX permissions, symlinks,
+#   Git performance, and SQLite locking (essential on Docker Desktop for Windows).
+# - Exposes zero host ports by default. Combine with compose.ssh.yml (or
+#   examples/compose.ssh.yml in a repository checkout) for optional public-key SSH.
+# - Scopes project name, container name, hostname, network, and named volumes per
+#   instance via SOVERAIGN_INSTANCE_NAME (or COMPOSE_PROJECT_NAME).
 name: ${COMPOSE_PROJECT_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
 
 services:
   agent:
-    image: ${SOVERAIGN_IMAGE:-docker.io/codebeltnet/soveraign:0.1.0}
-    container_name: ${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}}
-    hostname: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
+    image: ${SOVERAIGN_IMAGE:-docker.io/codebeltnet/soveraign:0.1.1}
+    container_name: ${SOVERAIGN_CONTAINER_NAME:-${SOVERAIGN_INSTANCE_NAME:-${COMPOSE_PROJECT_NAME:-soveraign-agent}}}
+    hostname: ${SOVERAIGN_INSTANCE_NAME:-${COMPOSE_PROJECT_NAME:-soveraign-agent}}
     restart: unless-stopped
     stdin_open: true
     tty: true
@@ -12,9 +21,17 @@ services:
     environment:
       SOVERAIGN_AGENT_NAME: ${SOVERAIGN_AGENT_NAME:-agent}
       SOVERAIGN_AGENT_DISPLAY_NAME: ${SOVERAIGN_AGENT_DISPLAY_NAME:-Soveraign Agent}
-      SOVERAIGN_INSTANCE_NAME: ${SOVERAIGN_INSTANCE_NAME:-soveraign-agent}
+      SOVERAIGN_INSTANCE_NAME: ${SOVERAIGN_INSTANCE_NAME:-${COMPOSE_PROJECT_NAME:-soveraign-agent}}
+      # Set BOTH to the digital colleague's identity (never the human operator's)
+      # to reconcile global Git user.name, user.email, and the `git bot` alias:
       SOVERAIGN_GIT_USER_NAME: ${SOVERAIGN_GIT_USER_NAME:-}
       SOVERAIGN_GIT_USER_EMAIL: ${SOVERAIGN_GIT_USER_EMAIL:-}
+      SOVERAIGN_SSH_ENABLED: ${SOVERAIGN_SSH_ENABLED:-false}
+      SOVERAIGN_SSH_PORT: ${SOVERAIGN_SSH_PORT:-2222}
+      SOVERAIGN_SSH_LISTEN_ADDRESS: ${SOVERAIGN_SSH_LISTEN_ADDRESS:-127.0.0.1}
+      SOVERAIGN_SSH_AUTHORIZED_KEYS: ${SOVERAIGN_SSH_AUTHORIZED_KEYS:-}
+      SOVERAIGN_CODEBELT_SKILLS_ENABLED: ${SOVERAIGN_CODEBELT_SKILLS_ENABLED:-true}
+      SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS: ${SOVERAIGN_SKILLS_REFRESH_INTERVAL_SECONDS:-86400}
       TZ: ${TZ:-UTC}
     volumes:
       - soveraign_home:/home/agent
