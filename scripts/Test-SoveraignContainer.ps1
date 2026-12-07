@@ -1575,9 +1575,21 @@ ln -s /tmp/root-only-target "$HOME/.cache"
 test "$(stat -c %u:%g /tmp/root-only-target)" = "0:0"
 rm -rf "$HOME/.ssh"
 ln -s /tmp/ssh-link-target "$HOME/.ssh"
-SSH_ERR="$(/usr/local/bin/soveraign-entrypoint true 2>&1 || true)"
-printf '%s\n' "$SSH_ERR" | grep -Fq 'must not be a symlink'
-test "$(stat -c '%u:%g:%a' /tmp/ssh-link-target)" = "0:0:755"
+SSH_RC=0
+SSH_ERR="$(/usr/local/bin/soveraign-entrypoint true 2>&1)" || SSH_RC=$?
+if [ "$SSH_RC" -eq 0 ]; then
+    echo "UNEXPECTED_SYMLINK_SSH_SUCCESS" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$SSH_ERR" | grep -Fq 'must not be a symlink'; then
+    printf 'MISSING_SYMLINK_SSH_DIAGNOSTIC (exit %s): %s\n' "$SSH_RC" "$SSH_ERR" >&2
+    exit 1
+fi
+SSH_TARGET_STAT="$(stat -c '%u:%g:%a' /tmp/ssh-link-target)"
+if [ "$SSH_TARGET_STAT" != "0:0:755" ]; then
+    echo "SYMLINK_SSH_TARGET_MODIFIED: $SSH_TARGET_STAT" >&2
+    exit 1
+fi
 echo SYMLINK_SAFETY_OK
 '@ -replace "`r", ''
     $symlinkCacheOut = (Invoke-CheckedDocker @(
