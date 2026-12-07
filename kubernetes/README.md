@@ -632,7 +632,9 @@ When `<old-data-pvc>` is backed by a dynamic/CSI StorageClass (or you want to re
 kubectl -n <namespace> exec deployment/<instance> -- bash -lc '
   set -euo pipefail
   df -h /home/agent /workspace /home/agent/.cache
-  ssh-keygen -lf /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub
+  if [[ "${SOVERAIGN_SSH_ENABLED:-false}" =~ ^(1|true|TRUE|yes|YES|on|ON)$ ]]; then
+    ssh-keygen -lf /home/agent/.config/soveraign/ssh/host_keys/ssh_host_ed25519_key.pub
+  fi
   soveraign-install-runtime list
   git config --global --list
   soveraign-sync-skills status
