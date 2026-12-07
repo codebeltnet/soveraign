@@ -1486,8 +1486,6 @@ echo SEEDED_V010
         '--name', $cUpgrade,
         '--cap-add', 'SYS_CHROOT',
         '--cap-add', 'AUDIT_WRITE',
-        '-e', 'SOVERAIGN_GIT_USER_NAME=Pilot Synth [bot]',
-        '-e', 'SOVERAIGN_GIT_USER_EMAIL=pilot-synth@example.invalid',
         '-e', 'SOVERAIGN_SSH_ENABLED=true',
         '-e', "SOVERAIGN_SSH_AUTHORIZED_KEYS=$pub1",
         '-e', 'SOVERAIGN_CODEBELT_SKILLS_ENABLED=false',
@@ -1644,8 +1642,9 @@ echo SYMLINK_SAFETY_OK
     } else {
         [System.IO.File]::SetUnixFileMode($composeSshKeyFile, [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite)
     }
-    $cmpSshOut = & $sshClient.Source -i $composeSshKeyFile -p $composePort `
+    $cmpSshOut = & $sshClient.Source -n -i $composeSshKeyFile -p $composePort `
         -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 `
+        -o ServerAliveInterval=5 -o ServerAliveCountMax=3 `
         -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$composeKnownHostsFile" `
         agent@127.0.0.1 'echo CMP_SSH_USER=$(whoami) CMP_SSH_AGENT=$SOVERAIGN_AGENT_NAME' 2>&1
     $cmpSshExit = $LASTEXITCODE
